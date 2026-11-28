@@ -26,17 +26,36 @@ export function createRelayGrouping(deps: {
    */
   const sessionGroups = new Map<string, number>()
   const titles = new Map<string, string>()
+  /** Opera Tab Islands dissolve 1-tab groups; maps groupId -> inert extension-owned anchor tabId. */
+  const anchorTabs = new Map<number, number>()
   const titlesKey = "agentSessionGroupTitles"
+  const anchorsKey = "agentGroupAnchorTabs"
   let sessionGroupsRestored: Promise<void> | undefined
   let recount: ReturnType<typeof setTimeout> | undefined
 
+  const saveAnchors = () => {
+    void chrome.storage.local.set({ [anchorsKey]: Object.fromEntries(anchorTabs) }).catch(() => undefined)
+  }
+
+  const isAnchorTab = (tabId: number | undefined): boolean => {
+    if (tabId === undefined) return false
+    for (const anchorId of anchorTabs.values()) if (anchorId === tabId) return true
+    return false
+  }
+
   const restoreSessionGroups = () =>
     (sessionGroupsRestored ??= chrome.storage.local
-      .get([SESSION_GROUPS_KEY, titlesKey])
+      .get([SESSION_GROUPS_KEY, titlesKey, anchorsKey])
       .then((stored) => {
         const labels = stored[titlesKey]
         if (isJsonObject(labels)) for (const [id, title] of Object.entries(labels))
           if (typeof title === "string") titles.set(id, title)
+        const anchors = stored[anchorsKey]
+        if (isJsonObject(anchors)) for (const [groupId, tabId] of Object.entries(anchors)) {
+          const parsedGroupId = Number(groupId)
+          if (Number.isInteger(parsedGroupId) && typeof tabId === "number" && !anchorTabs.has(parsedGroupId))
+            anchorTabs.set(parsedGroupId, tabId)
+        }
         const saved = stored[SESSION_GROUPS_KEY]
         if (!isJsonObject(saved)) return
         for (const [key, groupId] of Object.entries(saved))
@@ -53,8 +72,8 @@ export function createRelayGrouping(deps: {
   const serially = serialQueue()
 
   /** Opera can resolve tabs.group before tabGroups publishes the new group, or remap its groupId. */
-  const waitForGroup = async (groupId: number, context?: { readonly tabId?: number; readonly windowId?: number }) => {
-    const deadline = Date.now() + 2_000
+  const waitForGroup = async (groupId: number, context?: { readonly tabId?: number; readonly windowId?: number; readonly timeoutMs?: number }) => {
+    const deadline = Date.now() + (context?.timeoutMs ?? 2_000)
     let currentId = groupId
     let lastError: unknown
     do {
@@ -89,14 +108,117 @@ export function createRelayGrouping(deps: {
     throw lastError
   }
 
+  const removeAnchorForGroup = async (groupId: number) => {
+    const anchorId = anchorTabs.get(groupId)
+    if (anchorId === undefined) return
+    anchorTabs.delete(groupId)
+    saveAnchors()
+    await chrome.tabs.remove(anchorId).catch(() => undefined)
+  }
+
+  const cleanupOrphanAnchors = async () => {
+    if (!anchorTabs.size) return
+    let changed = false
+    for (const [groupId, anchorId] of Array.from(anchorTabs)) {
+      const anchor = await chrome.tabs.get(anchorId).catch(() => undefined)
+      if (!anchor || anchor.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+        anchorTabs.delete(groupId)
+        changed = true
+        if (anchor) await chrome.tabs.remove(anchorId).catch(() => undefined)
+        continue
+      }
+      const members = await chrome.tabs.query({ groupId }).catch(() => [])
+      const hasRealMembers = members.some((t) => t.id !== undefined && t.id !== anchorId && !isAnchorTab(t.id))
+      if (!hasRealMembers) {
+        anchorTabs.delete(groupId)
+        changed = true
+        await chrome.tabs.remove(anchorId).catch(() => undefined)
+      }
+    }
+    if (changed) saveAnchors()
+  }
+
   /** Undoes a group the relay made itself. A tab it is still responsible for keeps its idle tracking. */
   const undoGroup = (tabId: number) => TabCleanup.relayUngroup(tabId, () => chrome.tabs.ungroup(tabId).catch(() => undefined))
+
+  /**
+   * Creates a group for `tabId`. In Opera Tab Islands, 1-tab groups dissolve immediately, so if single-tab
+   * grouping fails and leaves the tab ungrouped, pair it with an inert extension-owned anchor tab.
+   */
+  const createGroupWithFallback = async (tabId: number, windowId: number, current: WebSocket): Promise<number> => {
+    if (deps.currentSocket() !== current) throw new Error("The relay reconnected while grouping the tab")
+    let groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } })
+    // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
+    if (deps.currentSocket() !== current) {
+      await undoGroup(tabId)
+      throw new Error("The relay reconnected while grouping the tab")
+    }
+    try {
+      const resolved = await waitForGroup(groupId, { tabId, windowId, timeoutMs: 400 })
+      if (deps.currentSocket() !== current) {
+        await undoGroup(tabId)
+        throw new Error("The relay reconnected while grouping the tab")
+      }
+      return resolved.id
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.startsWith("No group with id:")) throw error
+      const freshTab = await chrome.tabs.get(tabId).catch(() => undefined)
+      if (!freshTab || freshTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) throw error
+      // Opera Tab Islands can ignore createProperties when grouping a tab already in that window; retry without it.
+      groupId = await chrome.tabs.group({ tabIds: [tabId] })
+      try {
+        const resolved = await waitForGroup(groupId, { tabId, windowId, timeoutMs: 300 })
+        if (deps.currentSocket() !== current) {
+          await undoGroup(tabId)
+          throw new Error("The relay reconnected while grouping the tab")
+        }
+        return resolved.id
+      } catch (retryError) {
+        if (!(retryError instanceof Error) || !retryError.message.startsWith("No group with id:")) throw retryError
+        const afterRetry = await chrome.tabs.get(tabId).catch(() => undefined)
+        if (!afterRetry || afterRetry.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) throw retryError
+      }
+    }
+
+    // Opera Tab Islands require >= 2 tabs to keep a group alive; pair with an inert extension anchor tab.
+    const anchor = await chrome.tabs.create({
+      windowId,
+      url: chrome.runtime.getURL("group-anchor.html"),
+      active: false,
+    })
+    if (anchor.id === undefined) throw new Error("Failed to create group anchor tab")
+    const anchorId = anchor.id
+    try {
+      const deadline = Date.now() + 1_000
+      while (Date.now() < deadline) {
+        const currentAnchor = await chrome.tabs.get(anchorId).catch(() => undefined)
+        if (!currentAnchor || currentAnchor.status === "complete") break
+        await new Promise((resolve) => setTimeout(resolve, 40))
+      }
+      void chrome.tabs.update(anchorId, { autoDiscardable: false }).catch(() => undefined)
+      const twoTabGroupId = await chrome.tabs.group({ tabIds: [tabId, anchorId] })
+      const resolved = await waitForGroup(twoTabGroupId, { tabId, windowId, timeoutMs: 2_000 })
+      if (deps.currentSocket() !== current) {
+        await chrome.tabs.remove(anchorId).catch(() => undefined)
+        await undoGroup(tabId)
+        throw new Error("The relay reconnected while grouping the tab")
+      }
+      anchorTabs.set(resolved.id, anchorId)
+      saveAnchors()
+      return resolved.id
+    } catch (error) {
+      await chrome.tabs.remove(anchorId).catch(() => undefined)
+      await undoGroup(tabId)
+      throw error
+    }
+  }
 
   /** Keeps a shared group's title counting its tabs. */
   const countShared = async (groupId: number) => {
     const item = await chrome.tabGroups.get(groupId).catch(() => undefined)
     if (!item || !sharedGroup(item.title)) return
-    const count = (await chrome.tabs.query({ groupId }).catch(() => [])).length
+    const members = await chrome.tabs.query({ groupId }).catch(() => [])
+    const count = members.filter((t) => !isAnchorTab(t.id)).length
     if (count && item.title !== sharedTitle(count))
       await chrome.tabGroups.update(groupId, { title: sharedTitle(count) }).catch(() => undefined)
   }
@@ -124,20 +246,11 @@ export function createRelayGrouping(deps: {
       (item) => item.windowId === tab.windowId && sharedGroup(item.title),
     )
     let groupId = target?.id
+    await restoreSessionGroups()
     if (groupId !== undefined) {
       if (tab.groupId !== groupId) await chrome.tabs.group({ tabIds: [tabId], groupId })
     } else {
-      if (deps.currentSocket() !== current) throw new Error("The relay reconnected while grouping the tab")
-      groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
-      if (deps.currentSocket() !== current) {
-        await undoGroup(tabId)
-        throw new Error("The relay reconnected while grouping the tab")
-      }
-      await waitForGroup(groupId)
-      if (deps.currentSocket() !== current) {
-        await undoGroup(tabId)
-        throw new Error("The relay reconnected while grouping the tab")
-      }
+      groupId = await createGroupWithFallback(tabId, tab.windowId, current)
       await chrome.tabGroups.update(groupId, { title: sharedTitle(1), color: GROUP_COLOR })
     }
     await countShared(groupId)
@@ -181,29 +294,7 @@ export function createRelayGrouping(deps: {
       await AgentGroups.adopt(target.id)
       return target.id
     }
-    if (deps.currentSocket() !== current) throw new Error("The relay reconnected while grouping the tab")
-    let groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
-    // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
-    if (deps.currentSocket() !== current) {
-      await undoGroup(tabId)
-      throw new Error("The relay reconnected while grouping the tab")
-    }
-    let resolvedGroup: chrome.tabGroups.TabGroup
-    try {
-      resolvedGroup = await waitForGroup(groupId, { tabId, windowId: tab.windowId })
-    } catch (error) {
-      if (!(error instanceof Error) || !error.message.startsWith("No group with id:")) throw error
-      const freshTab = await chrome.tabs.get(tabId).catch(() => undefined)
-      if (!freshTab || freshTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) throw error
-      // Opera Tab Islands can ignore createProperties when grouping a tab already in that window; retry without it.
-      groupId = await chrome.tabs.group({ tabIds: [tabId] })
-      resolvedGroup = await waitForGroup(groupId, { tabId, windowId: tab.windowId })
-    }
-    groupId = resolvedGroup.id
-    if (deps.currentSocket() !== current) {
-      await undoGroup(tabId)
-      throw new Error("The relay reconnected while grouping the tab")
-    }
+    let groupId = await createGroupWithFallback(tabId, tab.windowId, current)
     await chrome.tabGroups.update(groupId, { title, color: GROUP_COLOR })
     setSessionGroup(key, groupId)
     await AgentGroups.adopt(groupId)
@@ -231,8 +322,12 @@ export function createRelayGrouping(deps: {
    * debugging bar: it leaves the group and idle cleanup tracks it no more, but it stays open.
    */
   const ungroup = async (tabId: number, options: { finished?: boolean; released?: boolean } = {}) => {
+    await restoreSessionGroups()
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    if (!tab) return
+    if (!tab) {
+      await cleanupOrphanAnchors()
+      return
+    }
     if (options.released) TabCleanup.forget(tabId)
     const grouped = tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
     if (!grouped && !options.finished && !options.released) return
@@ -241,9 +336,13 @@ export function createRelayGrouping(deps: {
     if (!options.released && !deps.isReloading() && (await TabCleanup.isTracked(tabId))) {
       deps.log.add("tab.closed", { tabId, reason: "agent finished with it" })
       await TabCleanup.closeAgentTab(tabId).catch(() => undefined)
+      await cleanupOrphanAnchors()
       return
     }
-    if (grouped) await undoGroup(tabId)
+    if (grouped) {
+      await undoGroup(tabId)
+      await cleanupOrphanAnchors()
+    }
   }
 
   /**
@@ -253,21 +352,38 @@ export function createRelayGrouping(deps: {
    * A tab the relay released instead of closing stays grouped and tracked, so the idle setting still applies.
    */
   const ungroupStale = async () => {
+    await restoreSessionGroups()
     const groups = (await chrome.tabGroups.query({})).filter((item) => ownedGroup(item.title))
     for (const item of groups)
       for (const tab of await chrome.tabs.query({ groupId: item.id }))
-        if (tab.id !== undefined && !deps.relayTabs.has(tab.id) && !(await TabCleanup.isTracked(tab.id)))
+        if (tab.id !== undefined && !isAnchorTab(tab.id) && !deps.relayTabs.has(tab.id) && !(await TabCleanup.isTracked(tab.id)))
           await chrome.tabs.ungroup(tab.id).catch(() => undefined)
+    await cleanupOrphanAnchors()
   }
 
   const onGroupRemoved = (removed: chrome.tabGroups.TabGroup) => {
-    void restoreSessionGroups().then(() => {
+    void restoreSessionGroups().then(async () => {
+      await removeAnchorForGroup(removed.id)
       const keys = Array.from(sessionGroups)
         .filter(([, groupId]) => groupId === removed.id)
         .map(([key]) => key)
       if (!keys.length) return
       keys.forEach((key) => { sessionGroups.delete(key); titles.delete(key) })
       void chrome.storage.local.set({ [SESSION_GROUPS_KEY]: Object.fromEntries(sessionGroups), [titlesKey]: Object.fromEntries(titles) }).catch(() => undefined)
+    })
+  }
+
+  const onTabRemoved = (tabId: number) => {
+    void restoreSessionGroups().then(async () => {
+      let changed = false
+      for (const [groupId, anchorId] of Array.from(anchorTabs)) {
+        if (anchorId === tabId) {
+          anchorTabs.delete(groupId)
+          changed = true
+        }
+      }
+      if (changed) saveAnchors()
+      await cleanupOrphanAnchors()
     })
   }
 
@@ -290,14 +406,16 @@ export function createRelayGrouping(deps: {
     for (const id of ids) {
       const group = await waitForGroup(id)
       const members = await chrome.tabs.query({ groupId: id })
-      if (!ownedGroup(group.title) || sharedGroup(group.title) || group.shared || members.some(t => t.id === undefined || !allowed.has(t.id)))
+      const realMembers = members.filter(t => !isAnchorTab(t.id))
+      if (!ownedGroup(group.title) || sharedGroup(group.title) || group.shared || realMembers.some(t => t.id === undefined || !allowed.has(t.id)))
         throw new Error("Group includes shared, user or another session's tabs")
-      groups.push({ group, members })
+      groups.push({ group, members: realMembers })
     }
     const result = []
     for (const { group } of groups) {
       const members = await chrome.tabs.query({ groupId: group.id })
-      if (members.some(t => t.id === undefined || !allowed.has(t.id))) throw new Error("Group membership changed; retry after inspection")
+      const realMembers = members.filter(t => !isAnchorTab(t.id))
+      if (realMembers.some(t => t.id === undefined || !allowed.has(t.id))) throw new Error("Group membership changed; retry after inspection")
       let blocked = members.some(t => t.active) && (params.title !== undefined || params.collapsed !== undefined)
         ? "active-tab"
         : params.collapsed === undefined ? undefined : await AgentGroups.setCollapsed(group.id, params.collapsed)
@@ -310,9 +428,9 @@ export function createRelayGrouping(deps: {
         await chrome.tabGroups.update(group.id, { title: `${params.title}${GROUP_MARKER}` })
       }
       const actual = await waitForGroup(group.id)
-      const confirmedMembers = await chrome.tabs.query({ groupId: group.id })
+      const confirmedMembers = (await chrome.tabs.query({ groupId: group.id })).filter(t => !isAnchorTab(t.id))
       if (actual.shared || confirmedMembers.some(t => t.id === undefined || !allowed.has(t.id))) throw new Error("Group membership changed during update")
-      if (members.length !== confirmedMembers.length || members.some(t => !confirmedMembers.some(current => current.id === t.id))) throw new Error("Group membership changed during update")
+      if (realMembers.length !== confirmedMembers.length || realMembers.some(t => !confirmedMembers.some(current => current.id === t.id))) throw new Error("Group membership changed during update")
       if (params.collapsed !== undefined && !blocked && actual.collapsed !== params.collapsed) throw new Error("Group state changed during update; inspect before retrying")
       result.push({ id: actual.id, windowId: actual.windowId, title: actual.title?.replace(/\u2063+$/, "") ?? "", collapsed: actual.collapsed,
         tabIds: confirmedMembers.map(t => t.id!), ...(blocked ? { blocked } : {}) })
@@ -322,7 +440,8 @@ export function createRelayGrouping(deps: {
 
   const onBrowserStartup = () => {
     sessionGroups.clear()
-    void chrome.storage.local.remove(SESSION_GROUPS_KEY)
+    anchorTabs.clear()
+    void chrome.storage.local.remove([SESSION_GROUPS_KEY, anchorsKey])
   }
 
   return {
@@ -334,6 +453,7 @@ export function createRelayGrouping(deps: {
     ungroup,
     ungroupStale,
     onGroupRemoved,
+    onTabRemoved,
     onBrowserStartup,
   }
 }

@@ -607,6 +607,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (change.groupId !== undefined) grouping.recountShared()
   })
   chrome.tabs.onAttached.addListener(() => grouping.recountShared())
+  chrome.tabs.onRemoved.addListener(grouping.onTabRemoved)
   chrome.tabGroups.onRemoved.addListener(grouping.onGroupRemoved)
   // Group ids don't survive a browser restart.
   chrome.runtime.onStartup.addListener(grouping.onBrowserStartup)
