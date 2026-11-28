@@ -74,7 +74,7 @@ export function createRelayCommands(deps: {
   }) => void
   readonly setUpdateNotice: (notice: AgentRelayUpdate | undefined) => void
   readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
-  readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
+  readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket, options?: { readonly forceSession?: boolean }) => Promise<number>
   readonly sessionGroup: (params: { sessionId: string; tabIds: number[]; title?: string; collapsed?: boolean }) => Promise<JsonObject>
   readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
   /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -201,6 +201,7 @@ export function createRelayCommands(deps: {
             number(params, "tabId"),
             typeof params?.sessionId === "string" ? params.sessionId : undefined,
             current,
+            { forceSession: params?.forceSession === true },
           ),
         }
       case "session.group": {

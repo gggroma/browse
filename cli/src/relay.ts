@@ -882,7 +882,7 @@ const makeRelay = Effect.fnUntraced(function* (options: {
           yield* Effect.tryPromise({ try: () => presentation.ensureTabGrouping(tabId), catch: cause => cause instanceof Error ? cause : new Error(String(cause)) })
           const link = browsers.browserTab(tabId)?.link
           if (!link) return yield* Effect.fail(new Error("Grouped setup lost its browser connection"))
-          const grouped = yield* sendToExtension({ method: "tabs.group", params: { tabId, sessionId: request.id } }, link)
+          const grouped = yield* sendToExtension({ method: "tabs.group", params: { tabId, sessionId: request.id, forceSession: true } }, link)
           const groupId = getNumber(grouped, "groupId")
           if (groupId === undefined || groupId < 0) return yield* Effect.fail(new Error("Grouped setup could not create a session group in the selected browser"))
         }
