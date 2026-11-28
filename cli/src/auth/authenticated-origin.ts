@@ -1,5 +1,6 @@
 import { Effect, Match, Schema } from "effect"
 import type { Page } from "patchright-core"
+import { checkPaymentUrl, PaymentBlockedError } from "../payment/policy.ts"
 import {
   AuthenticatedJsonOutcome,
   type AuthenticatedJsonMethod,
@@ -52,6 +53,10 @@ export const requestJson = Effect.fn("AuthenticatedOrigin.requestJson")(function
         }),
   })
   const { origin, requestUrl, startUrl } = target
+  const paymentDecision = checkPaymentUrl(requestUrl, request.method)
+  if (paymentDecision) {
+    return yield* Effect.fail(new PaymentBlockedError(paymentDecision))
+  }
 
   if (pageOrigin(page.url()) !== origin && startUrl !== undefined) {
     yield* Effect.tryPromise({

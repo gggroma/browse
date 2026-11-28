@@ -1,4 +1,5 @@
 import type { Frame, Page } from "patchright-core"
+import { checkPaymentWebMcp, PaymentBlockedError } from "../payment/policy.ts"
 
 const defaultFrameTimeoutMs = 5_000
 const maxTools = 100
@@ -61,6 +62,9 @@ export function createWebMcpHelper(page: Page): WebMcpHelper {
         throw new Error(`WebMCP tool ${JSON.stringify(name)} is registered in multiple frames; pass { frame }. Matching frames: ${matches.map(({ tool }) => tool.frame).join(", ")}`)
       }
       const match = matches[0]!
+      const pageUrl = typeof page.url === "function" ? page.url() : match.tool.frameUrl
+      const paymentDecision = checkPaymentWebMcp(match.tool, input, pageUrl)
+      if (paymentDecision) throw new PaymentBlockedError(paymentDecision)
       return await withTimeout(
         match.frame.evaluate(callWebMcpToolInPage, { name, inputJson: JSON.stringify(input) }),
         options.timeout ?? defaultFrameTimeoutMs,

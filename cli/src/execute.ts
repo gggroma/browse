@@ -3,6 +3,8 @@ import type { Browser, BrowserContext, Page } from "patchright-core"
 import { registerAriaSnapshotSelector } from "./snapshot/aria-snapshot.ts"
 import { registerRefSelector } from "./snapshot/ref-selector.ts"
 import * as AuthenticatedOrigin from "./auth/authenticated-origin.ts"
+import { installPaymentGuards } from "./payment/sandbox-guard.ts"
+import { isPaymentBlockedError, PAYMENT_BLOCKED_CODE } from "./payment/policy.ts"
 import { challengeWarning } from "./execute/challenge-detection.ts"
 import { executeAllowsNode, ExecuteRealm, pageVisibleApiWarning, type ExecuteCpuScheduler } from "./execute-realm.ts"
 import {
@@ -76,6 +78,7 @@ import {
 } from "./execute/result-formatting.ts"
 import { buildSandboxGlobals } from "./execute/sandbox-globals.ts"
 import * as NetworkCapture from "./network-capture.ts"
+import { SecretRedactor } from "./network-capture/redaction.ts"
 import { installPageReadTimeout } from "./execute/read-timeout.ts"
 import { tunePatchright } from "./execute/patchright-tuning.ts"
 import {
@@ -189,6 +192,7 @@ export class ExecuteSandbox extends DefaultPageHost {
   private readonly allowNode = executeAllowsNode()
   private readonly snapshotRefs: SnapshotRefRegistry = { selectors: new Map() }
   private readonly networkCapture = new NetworkCapture.Recorder()
+  private readonly sessionRedactor = new SecretRedactor()
   private readonly viewportGuardContexts = new WeakSet<BrowserContext>()
   /** The context whose pages this call gave its action budget, for the restore. */
   private actionTimeoutContext: BrowserContext | undefined
@@ -247,7 +251,7 @@ export class ExecuteSandbox extends DefaultPageHost {
                 })
               await this.networkCapture.settleForOutput()
               const extracted = extractExecuteMedia(result)
-              const redactedValue = this.networkCapture.redactValue(extracted.value)
+              const redactedValue = this.redactValue(extracted.value)
               const jsonSafeResult = toJsonSafeValue(redactedValue)
               const bounded = boundExecuteResult(stringifyResult(redactedValue), jsonSafeResult.serializable ? jsonSafeResult.value : undefined, jsonSafeResult.serializable)
               const warnings = this.finalizeWarnings(
@@ -260,10 +264,10 @@ export class ExecuteSandbox extends DefaultPageHost {
                 ...(bounded.hasValue ? { value: bounded.value } : {}),
                 ...(extracted.media.length > 0 ? { media: extracted.media } : {}),
                 isError: false,
-                logs: this.networkCapture.redactCaptureLogs(logs),
+                logs: this.redactLogs(logs),
                 logSummary,
                 warnings,
-                aftermath: this.networkCapture.redactCaptureAftermath(aftermath),
+                aftermath: this.redactAftermath(aftermath),
               }
             },
           })
@@ -286,7 +290,9 @@ export class ExecuteSandbox extends DefaultPageHost {
         onFailure: (error): ExecuteResult => {
           const logSummary = error instanceof ExecuteCodeError ? error.logSummary : emptyExecuteLogSummary()
           const aftermath = error instanceof ExecuteCodeError ? error.aftermath : undefined
-          const diagnostic = error instanceof SessionPageRecoveryError
+          const diagnostic = isPaymentBlockedError(error)
+            ? PAYMENT_BLOCKED_CODE
+            : error instanceof SessionPageRecoveryError
             ? `session-page/${error.reason}`
             : this.pageProtectedUi && isMaskedProtectedUiFailure(error)
             ? protectedExtensionUiDiagnostic
@@ -306,13 +312,13 @@ export class ExecuteSandbox extends DefaultPageHost {
               : formatLocatorFailurePageWarning(error instanceof ExecuteCodeError ? error.originalError : error, aftermath, this.recreatedFromClosedUrl),
           )
           return {
-            text: this.networkCapture.redactText(error instanceof ExecuteCodeError ? userCodeStack(error) : error.message),
+            text: this.redactText(error instanceof ExecuteCodeError ? userCodeStack(error) : error.message),
             isError: true,
-            logs: this.networkCapture.redactCaptureLogs(error instanceof ExecuteCodeError ? error.logs : []),
+            logs: this.redactLogs(error instanceof ExecuteCodeError ? error.logs : []),
             logSummary,
             warnings,
-            ...(diagnostic ? { diagnostic: this.networkCapture.redactText(diagnostic) } : {}),
-            ...(aftermath ? { aftermath: this.networkCapture.redactCaptureAftermath(aftermath) } : {}),
+            ...(diagnostic ? { diagnostic: this.redactText(diagnostic) } : {}),
+            ...(aftermath ? { aftermath: this.redactAftermath(aftermath) } : {}),
             ...(error instanceof ExecuteCodeError ? {} : { setupFailed: true as const }),
           }
         },
@@ -401,11 +407,49 @@ export class ExecuteSandbox extends DefaultPageHost {
     if (logCompactionWarning) {
       warnings.push(logCompactionWarning)
     }
-    return warnings.map((warning) => this.networkCapture.redactText(warning))
+    return warnings.map((warning) => this.redactText(warning))
+  }
+
+  registerSecret(value: string): void {
+    if (!value) return
+    this.sessionRedactor.addRedactionOnly(value)
+    this.networkCapture.registerSecret(value)
+  }
+
+  private redactText(text: string): string {
+    return this.networkCapture.redactText(this.sessionRedactor.redactText(text))
+  }
+
+  private redactValue(value: unknown): unknown {
+    return this.networkCapture.redactValue(this.sessionRedactor.redactValue(value))
+  }
+
+  private redactUrl(url: string): string {
+    return this.networkCapture.redactUrl(this.sessionRedactor.redactUrl(url))
+  }
+
+  private redactLogs(logs: readonly ExecuteLogEntry[]): readonly ExecuteLogEntry[] {
+    return logs.map((log) => ({
+      ...log,
+      text: this.redactText(log.text),
+      ...(log.location ? {
+        location: { ...log.location, url: this.redactUrl(log.location.url) },
+      } : {}),
+    }))
+  }
+
+  private redactAftermath(aftermath: ExecuteAftermath): ExecuteAftermath {
+    return {
+      ...aftermath,
+      startUrl: aftermath.startUrl ? this.redactUrl(aftermath.startUrl) : aftermath.startUrl,
+      endUrl: aftermath.endUrl ? this.redactUrl(aftermath.endUrl) : aftermath.endUrl,
+      navigations: aftermath.navigations.map((url) => this.redactUrl(url)),
+      ...(aftermath.challenge ? { challenge: { ...aftermath.challenge, url: this.redactUrl(aftermath.challenge.url) } } : {}),
+    }
   }
 
   redactNetworkCaptureText(text: string): string {
-    return this.networkCapture.redactText(text)
+    return this.redactText(text)
   }
 
   /**
@@ -598,6 +642,7 @@ export class ExecuteSandbox extends DefaultPageHost {
     this.actionTimeoutContext = context
     context.setDefaultTimeout?.(this.actionTimeoutMs)
     this.applyActionTimeout(page)
+    installPaymentGuards(page, context)
     this.installViewportGuards(context)
     this.networkCapture.bindPage(this.page)
     return { browser, context, page }
@@ -651,6 +696,7 @@ export class ExecuteSandbox extends DefaultPageHost {
       resolveDefaultPage: () => this.getSessionPage({ context }),
       disconnectSettled: () => this.disconnectSettled(),
       warnSyntheticInput: () => this.warnSyntheticInput(),
+      registerSecret: (value: string) => this.registerSecret(value),
     })
   }
 

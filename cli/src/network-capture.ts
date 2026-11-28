@@ -252,6 +252,12 @@ export class Recorder {
     active.outputUnsafe = !await settleFinalizers(active, this.recorderOptions.outputSettleTimeoutMs ?? 5_000)
   }
 
+  registerSecret(value: string): void {
+    const active = this.active
+    if (!active || !value) return
+    active.liveRedactor.addRedactionOnly(value)
+  }
+
   redactText(text: string): string {
     const active = this.active
     if (!active) return text

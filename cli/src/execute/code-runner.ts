@@ -22,6 +22,7 @@ import type {
   SnapshotRefHelper,
 } from "../snapshot.ts"
 import type { WebMcpHelper } from "./webmcp.ts"
+import type { AuthHelper } from "../auth/automation.ts"
 import { createExecuteLogCapture, createSandboxConsole } from "./log-capture.ts"
 import { delay, timedOut, withTimeout } from "./page-recovery.ts"
 import { safePageUrl } from "./target-selection.ts"
@@ -50,6 +51,7 @@ export type SandboxGlobals = {
   readonly snapshot: SnapshotHelper
   readonly ref: SnapshotRefHelper
   readonly webmcp: WebMcpHelper
+  readonly auth: AuthHelper
   readonly demonstrate: (message?: string, options?: HandoffCallOptions) => Promise<DemonstrationResult>
   readonly handoff: (message?: string, options?: HandoffCallOptions) => Promise<void>
   readonly network: {
@@ -175,6 +177,7 @@ const sandboxGlobalKeys = [
   "snapshot",
   "ref",
   "webmcp",
+  "auth",
   "handoff",
   "demonstrate",
   "network",

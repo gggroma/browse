@@ -14,6 +14,8 @@ import {
   type SnapshotRefRegistry,
 } from "../snapshot.ts"
 import { createWebMcpHelper } from "./webmcp.ts"
+import { createAuthHelper } from "../auth/automation.ts"
+import { wrapLocatorWithPaymentGuard } from "../payment/sandbox-guard.ts"
 import {
   nodeModules,
   type HandoffCallOptions,
@@ -44,6 +46,7 @@ export function buildSandboxGlobals(deps: {
   readonly resolveDefaultPage: () => Promise<Page>
   readonly disconnectSettled: () => Effect.Effect<void, Error>
   readonly warnSyntheticInput: () => void
+  readonly registerSecret?: ((value: string) => void) | undefined
 }): SandboxGlobals {
   const { browser, context, page } = deps
   const ariaSnapshot = createAriaSnapshotHelper(page)
@@ -135,8 +138,13 @@ export function buildSandboxGlobals(deps: {
     screenshotDiff: (diffOptions) => screenshotDiff(diffOptions),
     ariaSnapshot,
     snapshot,
-    ref,
+    ref: (id: string) => wrapLocatorWithPaymentGuard(ref(id), page),
     webmcp: createWebMcpHelper(page),
+    auth: createAuthHelper({
+      page,
+      registerSecret: deps.registerSecret ?? (() => {}),
+      handoff,
+    }),
     handoff,
     demonstrate,
     network: {

@@ -35,6 +35,8 @@
  * connection.
  */
 
+import { checkPaymentScript, checkPaymentUrl } from "../payment/policy.ts"
+
 const alwaysBlocked = new Map<string, string>([
   ["Network.clearBrowserCookies", "it would log the user out of every site in their browser"],
   ["Network.clearBrowserCache", "it would clear the user's entire browser cache"],
@@ -223,6 +225,8 @@ function guardNavigation(context: GuardContext): string | null {
   if (context.method !== "Page.navigate" && context.method !== "Target.createTarget") return null
   const url = context.params?.url
   if (typeof url !== "string") return null
+  const paymentDecision = checkPaymentUrl(url, "GET")
+  if (paymentDecision) return paymentDecision
   let scheme: string
   try {
     // WHATWG parsing strips the whitespace and control characters a browser would ignore too.
@@ -318,6 +322,25 @@ export function guardCdpMethod(context: GuardContext): string | null {
   }
   const navigation = guardNavigation(context)
   if (navigation) return navigation
+  if (context.method === "Network.loadNetworkResource") {
+    const url = context.params?.url
+    if (typeof url === "string") {
+      const paymentDecision = checkPaymentUrl(url, "GET")
+      if (paymentDecision) return paymentDecision
+    }
+  }
+  if (context.method === "Runtime.evaluate" || context.method === "Runtime.callFunctionOn") {
+    const source = typeof context.params?.expression === "string"
+      ? context.params.expression
+      : typeof context.params?.functionDeclaration === "string"
+      ? context.params.functionDeclaration
+      : ""
+    if (source) {
+      const pageUrl = context.pageUrls?.()[0]
+      const paymentDecision = checkPaymentScript(source, pageUrl)
+      if (paymentDecision) return paymentDecision
+    }
+  }
   if (context.method === "Network.loadNetworkResource" && !allowsAllStorage()) {
     // DevTools' resource loader fetches from the browser process with the user's credentials and no same-origin policy.
     const url = context.params?.url

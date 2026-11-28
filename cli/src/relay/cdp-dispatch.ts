@@ -3,6 +3,7 @@ import { WebSocket } from "ws"
 import type { BrowserLinks } from "./browser-links.ts"
 import type { CdpClientPool } from "../cdp/client-pool.ts"
 import { guardCdpMethod, scopeCdpResult } from "../cdp/guardrails.ts"
+import { isPaymentContextUrl, PAYMENT_BLOCKED_CODE } from "../payment/policy.ts"
 import type { CdpRouter } from "../cdp/router.ts"
 import type { CdpRuntime } from "../cdp/runtime.ts"
 import {
@@ -281,6 +282,17 @@ export function createCdpDispatcher(options: {
       catch: (error) => error instanceof Error ? error : new Error(String(error)),
     })
     const { tabId } = route
+    if (
+      (message.method === "Input.dispatchMouseEvent" && message.params?.type === "mousePressed") ||
+      (message.method === "Input.dispatchKeyEvent"
+        && (message.params?.type === "keyDown" || message.params?.type === "rawKeyDown")
+        && (message.params?.key === "Enter" || message.params?.key === " " || message.params?.code === "Enter" || message.params?.code === "NumpadEnter"))
+    ) {
+      const targetUrl = registry.tabTargets.get(tabId)?.targetInfo.url
+      if (isPaymentContextUrl(targetUrl)) {
+        return yield* Effect.fail(new Error(`${PAYMENT_BLOCKED_CODE}: blocked direct CDP input on payment/checkout URL ${targetUrl}`))
+      }
+    }
     // Fetch events are delivered through the tab's root announcement, so a client attached only to a child, or one
     // that detached the root, cannot answer them. Refuse instead of owning interception nobody can continue.
     if (message.method === "Fetch.enable") {
