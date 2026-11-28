@@ -47,6 +47,7 @@ const commandMethods = [
   "tabs.create",
   "tabs.remove",
   "tabs.keepOpen",
+  "tabs.windows",
   "tabs.group",
   "session.group",
   "tabs.ungroup",
