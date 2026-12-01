@@ -34,7 +34,7 @@ describe("payment prohibition policy", () => {
 
   test("blocks definite payment buttons in EN and UK, and fails closed on ambiguous buttons in payment context", () => {
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Pay $49.00" })).toContain(PAYMENT_BLOCKED_CODE)
-    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order" })).toContain(PAYMENT_BLOCKED_CODE)
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order", formMentionsChargeOrTotal: true })).toContain(PAYMENT_BLOCKED_CODE)
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Subscribe now" })).toContain(PAYMENT_BLOCKED_CODE)
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Upgrade plan" })).toContain(PAYMENT_BLOCKED_CODE)
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Оплатити 500 грн" })).toContain(PAYMENT_BLOCKED_CODE)
@@ -65,6 +65,26 @@ describe("payment prohibition policy", () => {
     // Cancel / View invoice remain allowed
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Cancel", formHasPaymentFields: false })).toBeNull()
     expect(checkPaymentElement({ tagName: "A", text: "View invoice", href: "https://app.example.test/invoices" })).toBeNull()
+  })
+
+  test("allows order-shaped controls without payment evidence, and still blocks them with it", () => {
+    // An order form (httpbin's pizza form, a booking, a support request) is not a payment: nothing here names money.
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Submit order" })).toBeNull()
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order" })).toBeNull()
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Confirm order", pageUrl: "https://httpbin.org/forms/post" })).toBeNull()
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Оформити замовлення" })).toBeNull()
+
+    // Any payment evidence keeps the same controls blocked, so a real shop checkout is unaffected.
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Submit order", formHasPaymentFields: true })).toContain(PAYMENT_BLOCKED_CODE)
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order", formHasPaymentIframe: true })).toContain(PAYMENT_BLOCKED_CODE)
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order", formMentionsChargeOrTotal: true })).toContain(PAYMENT_BLOCKED_CODE)
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order", pageHasPaymentContext: true })).toContain(PAYMENT_BLOCKED_CODE)
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Submit order", pageUrl: "https://shop.example.test/checkout/confirm" })).toContain(PAYMENT_BLOCKED_CODE)
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Оформити замовлення", formHasPaymentFields: true })).toContain(PAYMENT_BLOCKED_CODE)
+
+    // A blocked control names the matched phrase, so a false positive is diagnosable from the error alone.
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Pay now" })).toContain('matching "Pay now"')
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order", formMentionsChargeOrTotal: true })).toContain("payment evidence")
   })
 
   test("blocks PaymentRequest, ApplePaySession, Stripe confirm, and payment fetch in scripts", () => {

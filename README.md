@@ -457,6 +457,23 @@ groups, explicit rename/expand/collapse, tab churn, normal form fill/Submit and
 complete tab/group cleanup. The user's selected tab remained unchanged. Both
 saved Codex and Vibe registrations advertised all 14 enhanced MCP tools.
 
+## Local payment guard refinement
+
+The payment prohibition (`payment_blocked`) blocks every phrase that names money
+movement wherever it appears. Order-shaped confirmations are different: the same
+`Submit order` or `Place order` control serves a pizza form, a booking and a shop
+checkout, so blocking them everywhere refused ordinary non-payment submits. They
+are now blocked only when the page shows payment evidence, meaning card fields, a
+payment-provider iframe, a total or charge/expiry wording, or a payment/checkout
+URL. Everything else is unchanged: `Pay now`, `Buy now`, `Checkout now`,
+`Subscribe`, `Upgrade plan`, `Add funds`, `Top up`, `Transfer`, `Authorize
+payment`, `Save card for future`, the Ukrainian/Russian equivalents, hosted
+payment-provider checkouts, payment API endpoints and payment scripts stay blocked
+with no other evidence. A blocked control now names the matched phrase, or reports
+that the block came from page payment evidence, so a false positive is diagnosable
+from the error alone. Do not widen this by removing `payment_blocked` checks
+locally: report a wrong block instead.
+
 ## Fork build and browser updates
 
 This branch preserves the previously tested TypeScript backend and adds explicit

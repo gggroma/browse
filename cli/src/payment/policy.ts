@@ -71,8 +71,13 @@ const paymentMutationPathPattern = /\/(?:checkout|payments?|billing|subscription
 
 const safeNonPaymentControlPattern = /^(?:cancel|back|close|dismiss|return|skip|sign in|log in|login|sign out|log out|logout|view invoice|download invoice|billing history|payment history|pricing|plans|edit|remove|hide|show|details|help|faq|terms|privacy)$/i
 
-const definitePaymentAsciiPattern = /\b(?:pay(?:\s+now|\s+with|\s+\$|\s+€|\s+£|\s+₴|\s+\d)|place\s+(?:my\s+)?order|complete\s+(?:purchase|order|payment)|confirm\s+(?:payment|purchase|order|charge|transfer|subscription|upgrade)|buy\s+now|subscribe(?:\s+now|\s+to)?|upgrade\s+(?:plan|now|subscription)|start\s+paid|authorize\s+payment|confirm\s+and\s+pay|submit\s+(?:payment|order)|checkout\s+now|send\s+(?:money|payment)|transfer\s+(?:funds|money)|top\s*up|add\s+funds|deposit(?:\s+now)?|enable\s+autopay|save\s+card\s+for\s+future)\b/i
-const definitePaymentCyrillicPattern = /(?:^|[\s.,:;!?()[\]"'])(?:оплатити|сплатити|підтвердити\s+оплату|оформити\s+замовлення|переказати|поповнити|оплатить|подтвердить\s+оплату)(?=$|[\s.,:;!?()[\]"'0-9])/i
+const definitePaymentAsciiPattern = /\b(?:pay(?:\s+now|\s+with|\s+\$|\s+€|\s+£|\s+₴|\s+\d)|complete\s+(?:purchase|payment)|confirm\s+(?:payment|purchase|charge|transfer|subscription|upgrade)|buy\s+now|subscribe(?:\s+now|\s+to)?|upgrade\s+(?:plan|now|subscription)|start\s+paid|authorize\s+payment|confirm\s+and\s+pay|submit\s+payment|checkout\s+now|send\s+(?:money|payment)|transfer\s+(?:funds|money)|top\s*up|add\s+funds|deposit(?:\s+now)?|enable\s+autopay|save\s+card\s+for\s+future)\b/i
+const definitePaymentCyrillicPattern = /(?:^|[\s.,:;!?()[\]"'])(?:оплатити|сплатити|підтвердити\s+оплату|переказати|поповнити|оплатить|подтвердить\s+оплату)(?=$|[\s.,:;!?()[\]"'0-9])/i
+
+// Order-shaped confirmations carry no money by themselves: a pizza order form and a shop checkout both say them, and
+// blocking them everywhere refused ordinary non-payment submits. They count as payment only with payment evidence.
+const orderShapedAsciiPattern = /\b(?:place\s+(?:my\s+)?order|complete\s+order|confirm\s+order|submit\s+order)\b/i
+const orderShapedCyrillicPattern = /(?:^|[\s.,:;!?()[\]"'])(?:оформити\s+замовлення)(?=$|[\s.,:;!?()[\]"'0-9])/i
 
 const ambiguousSubmitAsciiPattern = /\b(?:submit|confirm|continue|next|proceed|finish|complete|done|save|authorize|approve|agree|accept)\b/i
 const ambiguousSubmitCyrillicPattern = /(?:^|[\s.,:;!?()[\]"'])(?:підтвердити|продовжити|далі|завершити|подтвердить|продолжить|далее)(?=$|[\s.,:;!?()[\]"'])/i
@@ -124,6 +129,15 @@ export function checkPaymentUrl(rawUrl: string, method = "GET"): string | null {
   return null
 }
 
+/** The phrase a label pattern matched, so a block names what tripped it instead of leaving the operator guessing. */
+function matchPhrase(text: string, pattern: RegExp): string | null {
+  if (!text) return null
+  const match = pattern.exec(text)
+  if (!match) return null
+  const phrase = match[0].replace(/^[\s.,:;!?()[\]"']+/, "").replace(/\s+/g, " ").trim()
+  return phrase.length > 0 ? phrase : null
+}
+
 export function checkPaymentElement(ctx: PaymentElementContext): string | null {
   const combinedLabel = [ctx.text, ctx.ariaLabel, ctx.name, ctx.id, ctx.testId]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
@@ -145,8 +159,9 @@ export function checkPaymentElement(ctx: PaymentElementContext): string | null {
     return null
   }
 
-  if (combinedLabel && (definitePaymentAsciiPattern.test(combinedLabel) || definitePaymentCyrillicPattern.test(combinedLabel))) {
-    return `${PAYMENT_BLOCKED_CODE}: blocked payment-related control (${visibleLabel || combinedLabel.slice(0, 80)})`
+  const paymentPhrase = matchPhrase(combinedLabel, definitePaymentAsciiPattern) ?? matchPhrase(combinedLabel, definitePaymentCyrillicPattern)
+  if (paymentPhrase) {
+    return `${PAYMENT_BLOCKED_CODE}: blocked payment-related control (${visibleLabel || combinedLabel.slice(0, 80)}) matching "${paymentPhrase}"`
   }
 
   const inPaymentContext = Boolean(
@@ -156,6 +171,13 @@ export function checkPaymentElement(ctx: PaymentElementContext): string | null {
     ctx.pageHasPaymentContext ||
     isPaymentContextUrl(ctx.pageUrl),
   )
+
+  const orderPhrase = matchPhrase(combinedLabel, orderShapedAsciiPattern) ?? matchPhrase(combinedLabel, orderShapedCyrillicPattern)
+  if (orderPhrase) {
+    return inPaymentContext
+      ? `${PAYMENT_BLOCKED_CODE}: blocked order control (${visibleLabel || orderPhrase}) because the page shows payment evidence`
+      : null
+  }
 
   if (!inPaymentContext) return null
 
