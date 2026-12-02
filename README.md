@@ -378,6 +378,9 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
   agents still can't take your focus with it.
 - After the relay restarts, the extension reconnects by itself within about half a minute; calls made in the meantime
   wait for it.
+- A script that hangs until its whole budget runs out, right after `page.setContent()`: the tab's document came from a
+  form POST. Every later locator on that page waits forever, and the action timeout does not end it. Navigate that tab
+  first (`page.goto("about:blank")` or the destination URL), or inject into a fresh tab.
 - An agent says browse's tools are missing: restart the agent (or reload its MCP servers) after `browse install`.
 - "The browser isn't answering" while the computer is very busy: raise `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS` and
   `OPENCODE_BROWSER_PING_TIMEOUT_MS`.
