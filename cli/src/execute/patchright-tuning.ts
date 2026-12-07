@@ -12,7 +12,8 @@ type Frame = {
   queryCount?: (progress: Progress, selector: string) => Promise<number>
   querySelectorAll?: (progress: Progress, selector: string) => Promise<unknown[]>
 }
-type ServerPage = { mainFrame(): Frame }
+type PageDelegate = { rafCountForStablePosition?: () => number }
+type ServerPage = { mainFrame(): Frame; delegate?: PageDelegate }
 
 /**
  * Patchright finds elements its own way so it can reach into closed shadow roots: it walks the DOM over CDP,
@@ -22,6 +23,11 @@ type ServerPage = { mainFrame(): Frame }
  * shadow roots, ~0.2-2 s. Playwright never reached into closed shadow roots, so count() and querySelectorAll()
  * go back to Playwright's lookup (Patchright's injected script, in the isolated world, which pages can't see) and
  * the shadow-root scan is off.
+ *
+ * Also on Windows, Chromium's CRPageDelegate returns `5` from `rafCountForStablePosition()`, forcing 6 consecutive
+ * `requestAnimationFrame`s before every click/check/hover. In background collapsed tabs (where Chrome throttles rAF
+ * to ~1 Hz), that stalls every action for several seconds. Normalizing it to `1` (matching macOS/Linux) preserves
+ * stability verification while eliminating the 4 extra 1 Hz background frames per action.
  *
  * The classes aren't exported; they're reached through the first page's main frame. If a Patchright update renames
  * these internals, nothing breaks: lookups stay correct but slower, and relay.log says so.
@@ -51,6 +57,10 @@ export function tunePatchright({ server }: { server?: { Page?: { prototype: Serv
         if (this.isNonRetriableError(error)) throw error
         return 0
       })
+    }
+    const delegateProto = this.delegate ? Object.getPrototypeOf(this.delegate) as PageDelegate : undefined
+    if (typeof delegateProto?.rafCountForStablePosition === "function") {
+      delegateProto.rafCountForStablePosition = () => 1
     }
     return frame
   }
