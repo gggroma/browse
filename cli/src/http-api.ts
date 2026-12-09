@@ -130,7 +130,9 @@ export function createHttpRequestHandler(options: {
     if (pathname === "/extension/reload-safe" && request.method === "POST" && options.reloadExtensionSafely) {
       runRequestEffect(response, Effect.gen(function* () {
         const input = yield* readJsonBody(request)
-        sendJson(response, yield* options.shutdown.maintenance(options.reloadExtensionSafely!(input)))
+        const force = Boolean(input && typeof input === "object" && !Array.isArray(input) && (input as Record<string, unknown>).force === true)
+        const effect = options.reloadExtensionSafely!(input)
+        sendJson(response, yield* (force ? effect : options.shutdown.maintenance(effect)))
       }))
       return
     }

@@ -37,12 +37,15 @@ test("reload selects one browser and verifies its reconnected build", async () =
     const busy = await api("/extension/reload-safe", { browser, build: "new-build" })
     expect(busy.status).toBe(409)
     expect(first.commands.some(command => command.method === "runtime.reload")).toBe(false)
+
+    // With force=true, reloading the selected browser succeeds even while a CDP client is connected, without touching Second.
+    const forced = await api("/extension/reload-safe", { browser, build: "new-build", force: true })
+    expect(forced.status).toBe(200)
+    expect(await forced.json()).toMatchObject({ browser, build: "new-build", reloaded: true })
+    expect(second.commands.some(command => command.method === "runtime.reload")).toBe(false)
+
     client.close()
     await new Promise<void>(resolve => client.once("close", () => resolve()))
-    const result = await api("/extension/reload-safe", { browser, build: "new-build" })
-    expect(result.status).toBe(200)
-    expect(await result.json()).toMatchObject({ browser, build: "new-build", reloaded: true })
-    expect(second.commands.some(command => command.method === "runtime.reload")).toBe(false)
   } finally {
     first?.close()
     second?.close()

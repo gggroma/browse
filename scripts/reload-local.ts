@@ -5,8 +5,11 @@ import { relayAuthorization } from "../cli/src/relay/secrets.ts"
 
 // The local relay verifies idle state while blocking admission, then reloads only the selected browser.
 const root = path.resolve(import.meta.dir, "..")
-const requestedBrowser = Bun.argv[2]
-if (Bun.argv.length > 3) throw new Error("Usage: bun scripts/reload-local.ts [browser-id]")
+const args = Bun.argv.slice(2)
+const forceReload = args.includes("--force")
+const positional = args.filter(arg => arg !== "--force")
+if (positional.length > 1) throw new Error("Usage: bun scripts/reload-local.ts [browser-id] [--force]")
+const requestedBrowser = positional[0]
 const build = (JSON.parse(readFileSync(path.join(root, "dist", "build.json"), "utf8")) as { build?: unknown }).build
 if (typeof build !== "string" || !build.trim()) throw new Error("Build the repository extension first")
 const endpoint = await verifiedRelayEndpoint()
@@ -50,7 +53,7 @@ const waitMs = Number(process.env.BROWSE_RELOAD_WAIT_MS ?? 150000)
 const deadline = Date.now() + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 150000)
 for (let attempt = 1; ; attempt++) {
   const response = await fetch(`${endpoint}/extension/reload-safe`, {
-    method: "POST", headers, body: JSON.stringify({ browser: selected.id, build }),
+    method: "POST", headers, body: JSON.stringify({ browser: selected.id, build, ...(forceReload ? { force: true } : {}) }),
     redirect: "error", signal: AbortSignal.timeout(30000),
   })
   if (response.status === 404) throw new Error("The running relay lacks guarded reload; restart it after browser work is idle")
@@ -60,7 +63,7 @@ for (let attempt = 1; ; attempt++) {
     break
   }
   const error = result.error ?? `Reload was not verified (HTTP ${response.status}); update the relay first`
-  if (!/browser work is active/i.test(error)) throw new Error(error)
+  if (!/browser work is active|timed out waiting for accepted work/i.test(error)) throw new Error(error)
   if (Date.now() >= deadline) {
     throw new Error(`${error}; gave up after ${attempt} attempts (set BROWSE_RELOAD_WAIT_MS to wait longer)`)
   }

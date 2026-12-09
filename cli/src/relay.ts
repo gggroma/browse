@@ -904,9 +904,10 @@ const makeRelay = Effect.fnUntraced(function* (options: {
       if (typeof request.browser !== "string" || typeof request.build !== "string" || !request.build.trim()) {
         return yield* Effect.fail(new Error("A browser ID and expected build are required"))
       }
-      // Reload detaches debugger sessions, including lent user tabs; never disturb them.
-      if (registry.rootTargetCount() || registry.childTargets.size || cdpClients.size || recordingRelay.recordingTabIds().length ||
-          Array.from(presentation.activeHandoffTabs.values()).some(tabs => tabs.size)) {
+      // Reload detaches debugger sessions, including lent user tabs; never disturb them unless force=true.
+      const force = request.force === true
+      if (!force && (registry.rootTargetCount() || registry.childTargets.size || cdpClients.size || recordingRelay.recordingTabIds().length ||
+          Array.from(presentation.activeHandoffTabs.values()).some(tabs => tabs.size))) {
         return yield* Effect.fail(new Error("Browser work is active; wait for all targets, recordings, handoffs and clients to finish"))
       }
       const link = browsers.byId(request.browser)
