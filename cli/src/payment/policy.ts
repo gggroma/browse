@@ -188,15 +188,23 @@ export function checkPaymentElement(ctx: PaymentElementContext): string | null {
     ctx.role?.toLowerCase() === "button",
   )
 
+  const contextReasons: string[] = []
+  if (ctx.formHasPaymentFields) contextReasons.push("payment-fields")
+  if (ctx.formHasPaymentIframe) contextReasons.push("payment-iframe")
+  if (ctx.formMentionsChargeOrTotal) contextReasons.push("charge-or-total")
+  if (ctx.pageHasPaymentContext && contextReasons.length === 0) contextReasons.push("page-payment-context")
+  if (isPaymentContextUrl(ctx.pageUrl)) contextReasons.push("payment-url")
+  const evidenceDetail = contextReasons.length > 0 ? ` [${contextReasons.join(", ")}]` : ""
+
   if (ctx.isSubmitOrKeySubmit) {
-    return `${PAYMENT_BLOCKED_CODE}: blocked form submission inside a payment or checkout context`
+    return `${PAYMENT_BLOCKED_CODE}: blocked form submission inside a payment or checkout context${evidenceDetail}`
   }
 
   if (
     isInteractiveSubmit &&
     (!visibleLabel || ambiguousSubmitAsciiPattern.test(visibleLabel) || ambiguousSubmitCyrillicPattern.test(visibleLabel))
   ) {
-    return `${PAYMENT_BLOCKED_CODE}: cannot confirm non-payment safety for ${visibleLabel ? `"${visibleLabel}"` : "submit control"} inside a payment/checkout context`
+    return `${PAYMENT_BLOCKED_CODE}: cannot confirm non-payment safety for ${visibleLabel ? `"${visibleLabel}"` : "submit control"} inside a payment/checkout context${evidenceDetail}`
   }
 
   return null

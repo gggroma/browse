@@ -85,6 +85,127 @@ describe("payment prohibition policy", () => {
     // A blocked control names the matched phrase, so a false positive is diagnosable from the error alone.
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Pay now" })).toContain('matching "Pay now"')
     expect(checkPaymentElement({ tagName: "BUTTON", text: "Place order", formMentionsChargeOrTotal: true })).toContain("payment evidence")
+    expect(checkPaymentElement({ tagName: "BUTTON", text: "Confirm", formMentionsChargeOrTotal: true })).toContain("[charge-or-total]")
+  })
+
+  test("allows non-payment dialogs and multiline editors even when background page has bare total/expiration words", async () => {
+    // Non-payment button with no payment evidence is allowed (even if background page had bare "total" or "expiration")
+    expect(checkPaymentElement({
+      tagName: "BUTTON",
+      type: "button",
+      text: "Create Task",
+      formHasPaymentFields: false,
+      formHasPaymentIframe: false,
+      formMentionsChargeOrTotal: false,
+      pageHasPaymentContext: false,
+      pageUrl: "https://yamsoft.mybsns.com/Tasks?board=6a4cae86c7187686e3ece8ae",
+    })).toBeNull()
+
+    // Multiline editor Enter in sandbox-guard does not set isSubmitOrKeySubmit=true, and dialog scoping ignores background text
+    let underlyingClicks = 0
+    let underlyingPresses = 0
+    class FakeHTMLElement {
+      innerText = ""
+    }
+    const fakeDialog = new FakeHTMLElement() as FakeHTMLElement & {
+      querySelector: () => null
+      querySelectorAll: () => never[]
+    }
+    fakeDialog.innerText = "Create New Task\nTitle\nDescription\nStatus: To Do\nCreate Task"
+    fakeDialog.querySelector = () => null
+    fakeDialog.querySelectorAll = () => []
+    const fakeEditor = Object.assign(new FakeHTMLElement(), {
+      tagName: "DIV",
+      isContentEditable: true,
+      getAttribute: (name: string) => (name === "role" ? "textbox" : name === "contenteditable" ? "true" : null),
+      closest: (sel: string) => {
+        if (sel === "[contenteditable='true']") return fakeEditor
+        if (sel.includes("dialog")) return fakeDialog
+        return null
+      },
+    })
+    const fakeCreateBtn = Object.assign(new FakeHTMLElement(), {
+      tagName: "BUTTON",
+      innerText: "Create Task",
+      getAttribute: (name: string) => (name === "type" ? "button" : null),
+      closest: (sel: string) => (sel.includes("dialog") ? fakeDialog : null),
+    })
+
+    const fakeLocator = {
+      click: async () => { underlyingClicks += 1 },
+      dblclick: async () => {},
+      tap: async () => {},
+      dispatchEvent: async () => {},
+      press: async () => { underlyingPresses += 1 },
+      evaluate: async (fn: (el: unknown, arg?: unknown) => unknown, arg?: unknown) => fn(fakeCreateBtn, arg),
+      evaluateAll: async () => [],
+      evaluateHandle: async () => ({}),
+      locator: () => fakeLocator,
+      first: () => fakeLocator,
+    } as unknown as Locator
+
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document")
+    const originalLocation = Object.getOwnPropertyDescriptor(globalThis, "location")
+    const originalHTMLElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLElement")
+    const originalHTMLInputElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLInputElement")
+    Object.defineProperty(globalThis, "HTMLElement", { configurable: true, value: FakeHTMLElement })
+    Object.defineProperty(globalThis, "HTMLInputElement", { configurable: true, value: class FakeHTMLInputElement {} })
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        activeElement: fakeEditor,
+        title: "Tasks",
+        body: { innerText: "Total: 38 tasks\nToken expiration warning\nBilling cycle" },
+        querySelector: () => fakeCreateBtn,
+        querySelectorAll: () => [],
+      },
+    })
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { href: "https://yamsoft.mybsns.com/Tasks?board=6a4cae86c7187686e3ece8ae" },
+    })
+    try {
+      const fakePage = {
+        url: () => "https://yamsoft.mybsns.com/Tasks?board=6a4cae86c7187686e3ece8ae",
+        goto: async () => {},
+        click: async () => { underlyingClicks += 1 },
+        tap: async () => {},
+        dispatchEvent: async () => {},
+        evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => await fn(arg),
+        evaluateHandle: async () => ({}),
+        keyboard: {
+          press: async () => { underlyingPresses += 1 },
+          down: async () => {},
+        },
+        mouse: { move: async () => {}, click: async () => {}, down: async () => {} },
+        locator: () => fakeLocator,
+        getByRole: () => fakeLocator,
+        frames: () => [],
+      } as unknown as Page
+      const fakeContext = { pages: () => [fakePage], on: () => {} } as unknown as BrowserContext
+
+      installPaymentGuards(fakePage, fakeContext)
+      await fakePage.keyboard.press("Enter")
+      await fakePage.locator("button").click()
+      expect(underlyingPresses).toBe(1)
+      expect(underlyingClicks).toBe(1)
+
+      // Real checkout dialog inside the same page with Order total MUST still be blocked
+      fakeDialog.innerText = "Checkout\nOrder total: $49.00\nConfirm"
+      fakeCreateBtn.innerText = "Confirm"
+      const blockedClick = await fakePage.locator("button").click().catch((e) => e)
+      expect(isPaymentBlockedError(blockedClick)).toBe(true)
+      expect(String(blockedClick)).toContain("[charge-or-total]")
+    } finally {
+      if (originalHTMLInputElement) Object.defineProperty(globalThis, "HTMLInputElement", originalHTMLInputElement)
+      else delete (globalThis as { HTMLInputElement?: unknown }).HTMLInputElement
+      if (originalHTMLElement) Object.defineProperty(globalThis, "HTMLElement", originalHTMLElement)
+      else delete (globalThis as { HTMLElement?: unknown }).HTMLElement
+      if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument)
+      else delete (globalThis as { document?: unknown }).document
+      if (originalLocation) Object.defineProperty(globalThis, "location", originalLocation)
+      else delete (globalThis as { location?: unknown }).location
+    }
   })
 
   test("blocks PaymentRequest, ApplePaySession, Stripe confirm, and payment fetch in scripts", () => {

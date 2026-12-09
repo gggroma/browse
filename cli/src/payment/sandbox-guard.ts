@@ -29,8 +29,8 @@ function probePaymentContextInDom(arg: {
     ?? (typeof arg.x === "number" && typeof arg.y === "number" ? document.elementFromPoint(arg.x, arg.y) : null)
     ?? (arg.useActiveElement ? document.activeElement : null)
 
-  const form = target?.closest?.("form") ?? null
-  const scope: ParentNode = form ?? document
+  const container = target?.closest?.("form") ?? target?.closest?.("[role='dialog'], dialog, [aria-modal='true']") ?? null
+  const scope: ParentNode = container ?? document
   const paymentFieldSelector = [
     "input[autocomplete^='cc-']",
     "input[name*='card' i]",
@@ -49,8 +49,13 @@ function probePaymentContextInDom(arg: {
     const title = frame.getAttribute("title") ?? ""
     return paymentIframeHost.test(src) || /card|payment|checkout/i.test(title)
   })
-  const scopeText = (form instanceof HTMLElement ? form.innerText : document.body?.innerText ?? "").slice(0, 3000)
-  const mentionsCharge = /\b(?:total|amount\s+due|order\s+total|card\s+number|cvv|cvc|expir(?:y|ation)|billing\s+cycle|auto-?renew|recurring\s+charge|до\s+сплати|сума\s+оплати)\b/i.test(scopeText)
+  const scopeText = (container instanceof HTMLElement ? container.innerText : document.body?.innerText ?? "").slice(0, 3000)
+  const mentionsCharge = /\b(?:amount\s+due|order\s+total|grand\s+total|subtotal|total\s+(?:due|to\s+pay|amount|price|cost|charge)|card\s+number|cvv|cvc|card\s+expir(?:y|ation)|expir(?:y|ation)\s+date|billing\s+cycle|auto-?renew|recurring\s+charge|до\s+сплати|сума\s+оплати)\b|(?:total|amount|due|price)\s*[:=]?\s*(?:\$|€|£|₴|usd|eur|gbp|uah)\s*\d|(?:\$|€|£|₴)\s*\d[\d,.]*\s*(?:total|due|\/\s*(?:mo|month|yr|year))\b/i.test(scopeText)
+  const isMultilineEditor = Boolean(
+    target?.tagName === "TEXTAREA" ||
+    (target instanceof HTMLElement && target.isContentEditable) ||
+    target?.closest?.("[contenteditable='true']"),
+  )
 
   const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null
   const buttonOrInput = (target?.closest?.("button, input, [role='button']") ?? target) as HTMLElement | null
@@ -71,6 +76,7 @@ function probePaymentContextInDom(arg: {
       resolvedHref = rawHref
     }
   }
+  const form = target?.closest?.("form") ?? null
   const rawAction = buttonOrInput?.getAttribute?.("formaction") ?? form?.getAttribute("action") ?? undefined
   let resolvedAction: string | undefined
   if (rawAction) {
@@ -98,7 +104,7 @@ function probePaymentContextInDom(arg: {
     pageUrl: location.href,
     pageTitle: document.title.slice(0, 200),
     pageHasPaymentContext: hasPaymentFields || hasPaymentIframe || mentionsCharge,
-    isSubmitOrKeySubmit: arg.isSubmitOrKeySubmit,
+    isSubmitOrKeySubmit: arg.isSubmitOrKeySubmit && !isMultilineEditor,
   }
 }
 
@@ -132,9 +138,12 @@ async function probeSelectorAndAssert(
       ({ sel, submit }: { readonly sel: string; readonly submit: boolean }) => {
         const el = document.querySelector(sel)
         const form = el?.closest?.("form") ?? null
-        const scope: ParentNode = form ?? document
+        const container = form ?? el?.closest?.("[role='dialog'], dialog, [aria-modal='true']") ?? null
+        const scope: ParentNode = container ?? document
         const hasPaymentFields = Boolean(scope.querySelector("input[autocomplete^='cc-'], input[name*='card' i], input[name*='cvv' i], input[name*='cvc' i]"))
         const hasPaymentIframe = Array.from(scope.querySelectorAll("iframe")).some((f) => /stripe\.com|paypal\.com|braintree|adyen|paddle|liqpay|wayforpay|fondy/i.test(f.getAttribute("src") ?? ""))
+        const scopeText = (container instanceof HTMLElement ? container.innerText : document.body?.innerText ?? "").slice(0, 3000)
+        const mentionsCharge = /\b(?:amount\s+due|order\s+total|grand\s+total|subtotal|total\s+(?:due|to\s+pay|amount|price|cost|charge)|card\s+number|cvv|cvc|card\s+expir(?:y|ation)|expir(?:y|ation)\s+date|billing\s+cycle|auto-?renew|recurring\s+charge|до\s+сплати|сума\s+оплати)\b|(?:total|amount|due|price)\s*[:=]?\s*(?:\$|€|£|₴|usd|eur|gbp|uah)\s*\d|(?:\$|€|£|₴)\s*\d[\d,.]*\s*(?:total|due|\/\s*(?:mo|month|yr|year))\b/i.test(scopeText)
         const text = (el instanceof HTMLInputElement ? el.value : (el as HTMLElement | null)?.innerText ?? el?.textContent ?? "").slice(0, 200)
         return {
           tagName: el?.tagName,
@@ -149,10 +158,10 @@ async function probeSelectorAndAssert(
           formAction: el?.getAttribute("formaction") ?? form?.getAttribute("action") ?? undefined,
           formHasPaymentFields: hasPaymentFields,
           formHasPaymentIframe: hasPaymentIframe,
-          formMentionsChargeOrTotal: /\b(?:total|amount\s+due|order\s+total|card\s+number|cvv|cvc|до\s+сплати)\b/i.test((form instanceof HTMLElement ? form.innerText : document.body?.innerText ?? "").slice(0, 3000)),
+          formMentionsChargeOrTotal: mentionsCharge,
           pageUrl: location.href,
           pageTitle: document.title.slice(0, 200),
-          pageHasPaymentContext: hasPaymentFields || hasPaymentIframe,
+          pageHasPaymentContext: hasPaymentFields || hasPaymentIframe || mentionsCharge,
           isSubmitOrKeySubmit: submit,
         } satisfies PaymentElementContext
       },
@@ -181,14 +190,20 @@ export function wrapLocatorWithPaymentGuard(locator: Locator, page: Page): Locat
     try {
       ctx = await rawLocatorEvaluate((element, submit) => {
         const form = element.closest?.("form") ?? null
-        const scope: ParentNode = form ?? document
+        const container = form ?? element.closest?.("[role='dialog'], dialog, [aria-modal='true']") ?? null
+        const scope: ParentNode = container ?? document
         const hasPaymentFields = Boolean(scope.querySelector("input[autocomplete^='cc-'], input[name*='card' i], input[name*='cvv' i], input[name*='cvc' i], input[id*='card' i]"))
         const hasPaymentIframe = Array.from(scope.querySelectorAll("iframe")).some((f) => /stripe\.com|paypal\.com|braintree|adyen|paddle|liqpay|wayforpay|fondy/i.test(f.getAttribute("src") ?? ""))
-        const scopeText = (form instanceof HTMLElement ? form.innerText : document.body?.innerText ?? "").slice(0, 3000)
-        const mentionsCharge = /\b(?:total|amount\s+due|order\s+total|card\s+number|cvv|cvc|expir(?:y|ation)|billing\s+cycle|auto-?renew|recurring\s+charge|до\s+сплати|сума\s+оплати)\b/i.test(scopeText)
+        const scopeText = (container instanceof HTMLElement ? container.innerText : document.body?.innerText ?? "").slice(0, 3000)
+        const mentionsCharge = /\b(?:amount\s+due|order\s+total|grand\s+total|subtotal|total\s+(?:due|to\s+pay|amount|price|cost|charge)|card\s+number|cvv|cvc|card\s+expir(?:y|ation)|expir(?:y|ation)\s+date|billing\s+cycle|auto-?renew|recurring\s+charge|до\s+сплати|сума\s+оплати)\b|(?:total|amount|due|price)\s*[:=]?\s*(?:\$|€|£|₴|usd|eur|gbp|uah)\s*\d|(?:\$|€|£|₴)\s*\d[\d,.]*\s*(?:total|due|\/\s*(?:mo|month|yr|year))\b/i.test(scopeText)
         const anchor = element.closest?.("a[href]") as HTMLAnchorElement | null
         const inputEl = element instanceof HTMLInputElement ? element : null
         const text = (inputEl?.value ?? (element as HTMLElement).innerText ?? element.textContent ?? "").slice(0, 200)
+        const isMultilineEditor = Boolean(
+          element.tagName === "TEXTAREA" ||
+          (element instanceof HTMLElement && element.isContentEditable) ||
+          element.closest?.("[contenteditable='true']"),
+        )
         return {
           tagName: element.tagName,
           type: element.getAttribute("type") ?? undefined,
@@ -206,7 +221,7 @@ export function wrapLocatorWithPaymentGuard(locator: Locator, page: Page): Locat
           pageUrl: location.href,
           pageTitle: document.title.slice(0, 200),
           pageHasPaymentContext: hasPaymentFields || hasPaymentIframe || mentionsCharge,
-          isSubmitOrKeySubmit: submit,
+          isSubmitOrKeySubmit: submit && !isMultilineEditor,
         } satisfies PaymentElementContext
       }, isSubmitOrKeySubmit)
     } catch {
