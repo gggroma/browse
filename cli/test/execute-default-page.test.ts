@@ -454,6 +454,8 @@ describe("DefaultPageHost relay reports", () => {
     expect(host.targetId()).toBeUndefined()
     expect(host.recreatedUrl()).toBe("https://example.com/")
     expect(host.warnings()).toEqual([defaultPageClosedWarning])
+    // Detaching during cleanup does not open a replacement page.
+    expect(host.warnings()[0]).not.toContain("created a new page")
   })
 
   test("markTargetDetached for a debugging bar dismissal names it, and not a closed page", async () => {

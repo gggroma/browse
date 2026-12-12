@@ -19,7 +19,7 @@ export const defaultHandoffTimeoutMs = 10 * 60 * 1_000
 export const defaultHandoffMessage = "Complete the requested task, then use the in-page continue control."
 export const timedOut = Symbol("timed-out")
 
-export const defaultPageClosedWarning = "The session default page was closed; created a new page. References to the old page in state are stale."
+export const defaultPageClosedWarning = "The session default page was closed. A later execute may open a new page. References to the old page in state are stale."
 /** The user dismissed the browser's debugging bar, which detaches the debugger from every tab but leaves them open. */
 export const debuggingBarDismissedWarning = "The user dismissed the browser's debugging bar (Cancel/OK), which disconnects browse from every tab. Browse no longer controls the session's page; tabs an agent opened stay open until idle cleanup closes them. To use a tab the user lent, ask them to lend it again with the browse toolbar button."
 export const debuggingBarDismissedStop = "The user dismissed the browser's debugging bar (Cancel/OK) while this script ran, which disconnects browse from every tab, so it was stopped. The tab may still be open but browse no longer controls it. Run execute again to continue in a new tab; to use a tab the user lent, ask them to lend it again with the browse toolbar button."

@@ -196,7 +196,7 @@ export const trySession = <A>(work: () => A) => Effect.try({ try: work, catch: (
 
 export const adoptionTipForUrl = (url: string): string => {
   const selector = targetUrlHintSelector(url)
-  return `Tip: an attached tab is open (${url}). Use session_adopt with targetUrl '${selector}' (CLI: ${cliCommand(`session adopt --target-url '${selector}'`)}) to drive it instead of this new tab.`
+  return `Tip: an attached tab is open (${url}). Use session_adopt with targetUrl '${selector}' (CLI: ${cliCommand(`session adopt --target-url '${selector}'`)}) to drive it if the user asked you to use that tab.`
 }
 
 export const shouldAppendAdoptionTip = (options: {

@@ -7,6 +7,7 @@ export const whatBrowseIs = `browse drives the user's real Chrome-family browser
 export const inspectActVerify = `Use one loop: inspect, act, verify.
 - Inspect with \`await snapshot()\` before choosing anything. Prefer the returned refs: \`await ref("e12").click()\`. Fall back to accessible locators (\`page.getByRole(...)\`, \`getByLabel(...)\`), then CSS.
 - Act with the narrowest stable control, and keep dependent steps in one \`execute\` while transient UI is open.
+- In background tabs, prefer \`locator.press("Enter")\` for a unique visible, enabled native link. For a visible, enabled native checkbox or radio, read \`isChecked()\`, press Space only to change the checkbox or select an unchecked radio, then verify. Keep clicks for pointer-specific behavior. Check the result before retrying.
 - Verify with a fresh page read (\`page.url()\`, a heading, or a new snapshot). A click that returned, or a handoff the user acknowledged, is not proof the task succeeded.
 - Refs belong to the page that was snapshotted: snapshot again after \`targetUrl\`/\`targetIndex\` selects another tab, or the refs are unknown.
 - When a submit's result disagrees with what you typed, read the values the page itself will send (\`page.evaluate(() => { const f = document.querySelector("form"); return f ? Array.from(new FormData(f).entries()) : [] })\`) before blaming input: a site's own submit handler can blank or rewrite fields the browser filled correctly.
@@ -32,6 +33,8 @@ export const agentHelp = `AGENT GUIDE
   - \`await snapshot()\` before choosing anything; click the returned refs (\`await ref("e12").click()\`).
   - Fall back to accessible locators (\`page.getByRole(...)\`), then CSS.
   - Keep dependent steps in one script while transient UI is open.
+  - On a unique visible, enabled native link, press Enter for fast background navigation.
+    For native checkboxes and radios, check state before and after pressing Space.
   - Verify with a fresh page read (\`page.url()\`, a heading, a new snapshot); a click that returned
     proves nothing.
 
