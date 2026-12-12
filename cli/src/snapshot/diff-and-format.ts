@@ -7,7 +7,7 @@ export function snapshotRefIdentity(entry: SnapshotRenderedEntry): string | unde
   return JSON.stringify([entry.selector, entry.role, entry.identityName ?? null, entry.frameKey ?? null])
 }
 
-export function findSnapshotLines(lines: readonly string[], query: string | RegExp, requestedContext: number | undefined): string {
+export function findSnapshotLines(lines: readonly string[], query: string | RegExp, requestedContext: number | undefined, maxItems: number): string {
   const context = Math.max(0, Math.min(10, Math.floor(requestedContext ?? 2)))
   const matches: number[] = []
   for (const [index, line] of lines.entries()) {
@@ -22,12 +22,17 @@ export function findSnapshotLines(lines: readonly string[], query: string | RegE
   if (matches.length === 0) {
     return `No snapshot lines matched ${Predicate.isString(query) ? JSON.stringify(query) : query.toString()}.`
   }
-  const included = new Set<number>()
-  for (const index of matches) {
-    for (let candidate = Math.max(0, index - context); candidate <= Math.min(lines.length - 1, index + context); candidate++) {
-      included.add(candidate)
+  // Keep matches first, then use the remaining budget for their nearest neighbors.
+  const included = new Set(matches.slice(0, maxItems))
+  for (let distance = 1; distance <= context && included.size < maxItems; distance++) {
+    for (const index of matches) {
+      if (index >= distance) included.add(index - distance)
+      if (included.size === maxItems) break
+      if (index + distance < lines.length) included.add(index + distance)
+      if (included.size === maxItems) break
     }
   }
+  const limit = matches.length > maxItems ? ` (showing first ${maxItems})` : ""
   const output: string[] = []
   let previous = -2
   for (const index of [...included].sort((left, right) => left - right)) {
@@ -35,7 +40,7 @@ export function findSnapshotLines(lines: readonly string[], query: string | RegE
     output.push(lines[index]!)
     previous = index
   }
-  return [`${matches.length} matching snapshot ${matches.length === 1 ? "line" : "lines"}:`, ...output].join("\n")
+  return [`${matches.length} matching snapshot ${matches.length === 1 ? "line" : "lines"}${limit}:`, ...output].join("\n")
 }
 
 export function formatSnapshotLine(entry: SnapshotRenderedEntry, id?: string): string {

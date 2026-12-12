@@ -127,6 +127,7 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
     }
     const depth = Math.max(1, Math.min(16, Math.floor(options.depth ?? 10)))
     const maxItems = Math.max(1, Math.min(200, Math.floor(options.maxItems ?? 80)))
+    const maxCandidates = Math.max(1_000, maxItems * 20)
     const includeFrames = options.frames !== false
     const timeoutMs = options.timeout ?? defaultSnapshotTimeoutMs
     const deadline = Date.now() + timeoutMs
@@ -135,7 +136,8 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       expandNavigation: options.find !== undefined,
       depth,
       interactive: options.interactive ?? false,
-      maxCandidates: Math.max(1_000, maxItems * 20),
+      maxCandidates,
+      findAll: false,
       maxItems,
       rootSelector: withinSelector ?? refRoot?.selector,
       rootRole: refRoot?.role,
@@ -169,6 +171,12 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
     if (options.diff && (baselineSnapshot?.page !== page || baselineSnapshot.signature !== signature)) {
       throw new Error("snapshot({ diff: true }) must use the same page and snapshot options as the previous snapshot")
     }
+
+    const compatiblePrevious = baselineSnapshot?.page === page && baselineSnapshot.signature === signature ? baselineSnapshot : undefined
+    const useDiff = options.diff === true || (options.delta === true && compatiblePrevious !== undefined)
+    // Search the bounded candidate set before spending the display budget on matches and context.
+    settings.findAll = options.find !== undefined && !useDiff
+    const captureLimit = settings.findAll ? maxCandidates : maxItems
 
     // A `within` locator scoped to an iframe captures, and registers refs, in that frame. A ref root remembers
     // the frame it was captured in, so `within: ref("e12")` reads the same document.
@@ -262,9 +270,10 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
     registry.selectors.clear()
 
     const main = renderSnapshotCapture(result)
+    let remainingItems = Math.max(0, captureLimit - main.entries.length)
     const frameBudget: SnapshotFrameBudget = {
       frames: maxSnapshotFrames,
-      items: Math.max(0, maxItems - main.entries.length),
+      items: remainingItems,
       skipped: { budget: 0, deadline: 0, items: 0 },
     }
     const frameNodes: ReadonlyMap<number, SnapshotFrame> = includeFrames && result.entries.some((entry) => entry.iframe)
@@ -279,7 +288,7 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
         })
       : new Map()
 
-    // Merge frame documents under their iframe lines. The main capture already spent part of maxItems; frame
+    // Merge frame documents under their iframe lines. The main capture already spent part of the limit; frame
     // content and its nested frames share what is left, so the whole snapshot stays within one budget.
     const entries: SnapshotRenderedEntry[] = []
     const frameObjects = new Map<string, { readonly frame: Frame; readonly generation: number }>()
@@ -292,13 +301,19 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       frameIds.set(frame, key)
       return key
     }
-    let remainingItems = Math.max(0, maxItems - main.entries.length)
+    const partialSearch = new Set<string>()
+    // Diagnostics must survive a no-match search without becoming searchable content.
+    const note = (message: string, indent = "") => {
+      if (settings.findAll) partialSearch.add(message)
+      else entries.push({ prefix: indent + message })
+    }
+    const limitReason = settings.findAll ? "candidate limit reached" : "maxItems reached"
     let omittedFrames = 0
     const frameCount = (node: SnapshotFrame): number => 1 + [...node.children.values()].reduce((sum, child) => sum + frameCount(child), 0)
     const emitFrame = (node: SnapshotFrame, indent: number): void => {
       const indentation = "  ".repeat(indent)
       if (node.note) {
-        entries.push({ prefix: `${indentation}- ... ${node.note}` })
+        note(`- ... ${node.note}`, indentation)
         return
       }
       const frame = node.frame
@@ -312,7 +327,7 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       const child = renderSnapshotCapture(node.capture)
       for (const [index, entry] of child.entries.entries()) {
         if (remainingItems <= 0) {
-          entries.push({ prefix: `${indentation}- ... frame content truncated (maxItems reached)` })
+          note(`- ... frame content truncated (${limitReason})`, indentation)
           // Nested frames under the entries that never rendered are skipped too; count them in the note.
           for (const [nestedIndex, nested] of node.children) if (nestedIndex >= index) omittedFrames += frameCount(nested)
           break
@@ -323,8 +338,8 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
         const nested = node.children.get(index)
         if (nested) emitFrame(nested, indent + child.depths[index]! + 1)
       }
-      if (node.capture.truncated && remainingItems > 0) {
-        entries.push({ prefix: `${indentation}- ... frame content truncated after ${maxItems} items` })
+      if (node.capture.truncated && (remainingItems > 0 || settings.findAll)) {
+        note(`- ... frame content truncated after ${node.capture.entries.length} items`, indentation)
       }
     }
     for (const [index, entry] of main.entries.entries()) {
@@ -332,14 +347,13 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       const node = frameNodes.get(index)
       if (node) emitFrame(node, main.depths[index]! + 1)
     }
-    if (result.truncated) entries.push({ prefix: `- ... truncated after ${maxItems} items` })
-    if (frameBudget.skipped.items > 0) entries.push({ prefix: frameSkipNote(frameBudget.skipped.items, "maxItems reached") })
-    if (frameBudget.skipped.budget > 0) entries.push({ prefix: frameSkipNote(frameBudget.skipped.budget, `${maxSnapshotFrames} iframes at most per snapshot`) })
-    if (frameBudget.skipped.deadline > 0) entries.push({ prefix: frameSkipNote(frameBudget.skipped.deadline, "snapshot deadline reached") })
-    if (omittedFrames > 0) entries.push({ prefix: frameSkipNote(omittedFrames, "maxItems reached") })
+    if (result.truncated) note(`- ... truncated after ${captureLimit} items`)
+    if (frameBudget.skipped.items > 0) note(frameSkipNote(frameBudget.skipped.items, limitReason))
+    if (frameBudget.skipped.budget > 0) note(frameSkipNote(frameBudget.skipped.budget, `${maxSnapshotFrames} iframes at most per snapshot`))
+    if (frameBudget.skipped.deadline > 0) note(frameSkipNote(frameBudget.skipped.deadline, "snapshot deadline reached"))
+    if (omittedFrames > 0) note(frameSkipNote(omittedFrames, limitReason))
 
     const samePagePrevious = latestSnapshot?.page === page ? latestSnapshot : undefined
-    const compatiblePrevious = baselineSnapshot?.page === page && baselineSnapshot.signature === signature ? baselineSnapshot : undefined
     let nextRef = registry.nextRef ?? 1
     // Ids carry over from the previous snapshot of this page even if its options differed, e.g. snapshot({ maxItems }).
     const reusableRefs = new Map<string, string[]>()
@@ -380,7 +394,6 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       if (entry.refId) registerRef(entry, entry.refId)
     }
 
-    const useDiff = options.diff === true || (options.delta === true && compatiblePrevious !== undefined)
     // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline.
     registry.latestSnapshot = { page, signature, entries: rendered }
     if (settings.expandNavigation !== true) {
@@ -391,7 +404,11 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       const lines = rendered.map((entry) => formatSnapshotLine(entry, entry.refId))
       return options.find === undefined
         ? [...notes, ...lines].join("\n")
-        : [...notes, findSnapshotLines(lines, options.find, options.context)].join("\n")
+        : [
+          ...notes,
+          ...(partialSearch.size ? ["Partial search", ...partialSearch] : []),
+          findSnapshotLines(lines, options.find, options.context, maxItems),
+        ].join("\n")
     }
 
     const operations = diffSnapshotEntries(compatiblePrevious?.entries ?? [], rendered)

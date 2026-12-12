@@ -6,6 +6,7 @@ export const whatBrowseIs = `browse drives the user's real Chrome-family browser
 
 export const inspectActVerify = `Use one loop: inspect, act, verify.
 - Inspect with \`await snapshot()\` before choosing anything. Prefer the returned refs: \`await ref("e12").click()\`. Fall back to accessible locators (\`page.getByRole(...)\`, \`getByLabel(...)\`), then CSS.
+- Search dense pages with \`snapshot({ find: "Submit", context: 0, maxItems: 5 })\`. Scope partial searches to a smaller region. Wait for distinctive destination content after navigation.
 - Act with the narrowest stable control, and keep dependent steps in one \`execute\` while transient UI is open.
 - In background tabs, prefer \`locator.press("Enter")\` for a unique visible, enabled native link. For a visible, enabled native checkbox or radio, read \`isChecked()\`, press Space only to change the checkbox or select an unchecked radio, then verify. Keep clicks for pointer-specific behavior. Check the result before retrying.
 - Verify with a fresh page read (\`page.url()\`, a heading, or a new snapshot). A click that returned, or a handoff the user acknowledged, is not proof the task succeeded.
@@ -33,6 +34,8 @@ export const agentHelp = `AGENT GUIDE
   - \`await snapshot()\` before choosing anything; click the returned refs (\`await ref("e12").click()\`).
   - Fall back to accessible locators (\`page.getByRole(...)\`), then CSS.
   - Keep dependent steps in one script while transient UI is open.
+  - Search dense pages with \`snapshot({ find: "Submit", context: 0, maxItems: 5 })\`.
+    Scope partial searches to a smaller region. Wait for distinctive destination content after navigation.
   - On a unique visible, enabled native link, press Enter for fast background navigation.
     For native checkboxes and radios, check state before and after pressing Space.
   - Verify with a fresh page read (\`page.url()\`, a heading, a new snapshot); a click that returned

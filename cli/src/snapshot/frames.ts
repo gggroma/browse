@@ -106,7 +106,7 @@ export async function captureSnapshotFrames(options: {
     // Recorded before the read: a frame that navigates while it is captured keeps a stale generation, so the
     // refs registered from that document fail closed instead of resolving into the new one.
     const generation = options.frameGenerations.get(frame) ?? 0
-    const settings = childSettings(options.settings, entry.depth)
+    const settings = childSettings(options.settings, entry.depth, options.budget.items)
     try {
       const capture = await Effect.runPromise(runPlaywrightOperation({
         label: "Frame snapshot",
@@ -173,12 +173,12 @@ async function contentFrameOf(parent: Frame, selector: string, timeoutMs: number
 }
 
 /** A child document keeps the parent's presentation choices, never its root scope, and a bounded budget. */
-function childSettings(settings: SnapshotCaptureSettings, iframeDepth: number): SnapshotCaptureSettings {
+function childSettings(settings: SnapshotCaptureSettings, iframeDepth: number, remaining: number): SnapshotCaptureSettings {
   const { rootSelector: _selector, rootRole: _role, rootName: _name, reportRootFallback: _fallback, ...inherited } = settings
   return {
     ...inherited,
     depth: Math.max(1, inherited.depth - iframeDepth - 1),
-    maxCandidates: Math.max(200, inherited.maxItems * 20),
+    maxCandidates: inherited.findAll ? remaining : Math.max(200, inherited.maxItems * 20),
     rootSelector: undefined,
     rootRole: undefined,
     rootName: undefined,
