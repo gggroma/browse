@@ -15,15 +15,16 @@ describe("tunePatchright", () => {
       }
     }
 
+    const progress = { race: <T>(p: Promise<T>) => p }
     class FakeFrame {
       readonly selectors = new FakeSelectors()
       isNonRetriableError(error: unknown) {
         return error instanceof TypeError
       }
-      async queryCount() {
+      async queryCount(_progress: typeof progress, _selector: string) {
         return 999
       }
-      async querySelectorAll() {
+      async querySelectorAll(_progress: typeof progress, _selector: string) {
         return ["slow"]
       }
     }
@@ -49,7 +50,6 @@ describe("tunePatchright", () => {
     const resolvedFrame = page.mainFrame()
     expect(await resolvedFrame.selectors._hasClosedShadowRoots()).toBe(false)
 
-    const progress = { race: <T>(p: Promise<T>) => p }
     expect(await resolvedFrame.queryCount(progress, "a")).toBe(42)
     expect(await resolvedFrame.querySelectorAll(progress, "a")).toEqual(["el1", "el2"])
     expect(delegate.rafCountForStablePosition()).toBe(1)

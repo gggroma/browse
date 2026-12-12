@@ -5,6 +5,7 @@
 //! (`browse-page`, `browse-capture`, `browse-script`, and the relay's tab/policy layer) program solely against
 //! these traits.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::{HandoffResult, TabOptions};
+use crate::TabOptions;
 
 // ---------------------------------------------------------------------------
 // Opaque identifiers
@@ -85,6 +86,53 @@ id_type!(RequestId);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct DocumentId(pub u64);
 
+impl DocumentId {
+    pub fn next() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Whether navigating from `current` to `next` only changes the URL fragment (same document).
+pub fn is_fragment_change(current: &str, next: &str) -> bool {
+    next.contains('#')
+        && !current.is_empty()
+        && current.split('#').next().unwrap_or("") == next.split('#').next().unwrap_or("")
+}
+
+/// Pre-order traversal of a frame map starting at `root`, visiting each frame's children in sorted id order.
+pub fn order_frames<K, T, V>(
+    frames: &std::collections::HashMap<K, T>,
+    root: K,
+    parent_of: impl Fn(&T) -> Option<&K>,
+    extract: impl Fn(&T) -> V,
+) -> Vec<V>
+where
+    K: Eq + std::hash::Hash + Ord + Clone,
+{
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(entry) = frames.get(&id) {
+            out.push(extract(entry));
+            let mut children: Vec<K> = frames
+                .iter()
+                .filter(|(_, candidate)| parent_of(candidate) == Some(&id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            children.sort();
+            children.reverse();
+            stack.extend(children);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Typed errors
 // ---------------------------------------------------------------------------
@@ -95,6 +143,9 @@ pub enum CloseReason {
     Crashed,
     Detached(String),
     BrowserDisconnected,
+    /// Chrome detached the debugger from the tab and browse attached it again (another extension's frame in the
+    /// page, say). The page stays, but the new attachment starts with nothing enabled, so events in between are lost.
+    Reattached,
 }
 
 impl fmt::Display for CloseReason {
@@ -104,6 +155,10 @@ impl fmt::Display for CloseReason {
             CloseReason::Crashed => write!(f, "its tab crashed"),
             CloseReason::Detached(reason) => write!(f, "its tab went away ({reason})"),
             CloseReason::BrowserDisconnected => write!(f, "the browser disconnected"),
+            CloseReason::Reattached => write!(
+                f,
+                "Chrome detached browse from its tab and browse attached again (often another extension's popup in the page), so anything after that was missed"
+            ),
         }
     }
 }
@@ -142,6 +197,9 @@ pub enum DriverError {
     Unsupported(&'static str),
     #[error("timed out after {} ms", .0.as_millis())]
     Timeout(Duration),
+    /// The browser has no dialog open to answer.
+    #[error("no dialog is open")]
+    NoDialog,
     #[error("{0}")]
     Protocol(String),
 }
@@ -176,12 +234,16 @@ pub enum BrowserEvent {
     Disconnected,
 }
 
-/// Optional browser-chrome UX available when an extension runs inside the user's visible browser.
-#[async_trait]
-pub trait UserPresence: Send + Sync {
-    async fn handoff(&self, target: &TargetId, message: &str, timeout: Duration) -> anyhow::Result<HandoffResult>;
-    async fn set_group(&self, target: &TargetId, group: Option<&str>) -> anyhow::Result<()>;
-    async fn set_keep_open(&self, target: &TargetId, keep_open: bool) -> anyhow::Result<()>;
+/// Where a direct browser opens a new tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WindowPlacement {
+    /// Browser's default window.
+    #[default]
+    Default,
+    /// Open this tab in a new window of its own.
+    NewWindow,
+    /// Open this tab in the same window as an existing target.
+    Beside(TargetId),
 }
 
 /// Browser-level control driver (`cdp+extension`, `cdp+ws`, `bidi+ws`, ...).
@@ -190,12 +252,23 @@ pub trait BrowserDriver: Send + Sync {
     fn info(&self) -> &DriverInfo;
     fn events(&self) -> broadcast::Receiver<BrowserEvent>;
     async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId>;
+    /// Opens a new tab with explicit window placement (`NewWindow` or `Beside(target)`). Drivers without window
+    /// placement accept `Default` via `open` and return `DriverError::Unsupported` for explicit placement.
+    async fn open_placed(&self, url: Option<&str>, opts: &TabOptions, placement: &WindowPlacement) -> DriverResult<TargetId> {
+        match placement {
+            WindowPlacement::Default => self.open(url, opts).await,
+            WindowPlacement::NewWindow | WindowPlacement::Beside(_) => Err(DriverError::Unsupported("window placement")),
+        }
+    }
+    /// Returns each live top-level target's browser window id (opaque protocol string, e.g. WebDriver BiDi
+    /// `clientWindow`). When `targets` is empty, returns all top-level targets the browser knows; when non-empty,
+    /// filters to those targets.
+    async fn target_windows(&self, _targets: &[TargetId]) -> DriverResult<HashMap<TargetId, String>> {
+        Ok(HashMap::new())
+    }
     async fn close(&self, target: &TargetId) -> DriverResult<()>;
     /// Attach to `target` and return a ready-to-use `TabDriver` (no separate init step).
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>>;
-    fn presence(&self) -> Option<&dyn UserPresence> {
-        None
-    }
     /// Ends the protocol session and closes the transport, leaving the browser's tabs alone. Idempotent and
     /// infallible: a browser that already went away has nothing left to end.
     async fn shutdown(&self) {}
@@ -806,6 +879,28 @@ pub struct ScreencastFrame {
 // Core TabDriver & CaptureDriver traits
 // ---------------------------------------------------------------------------
 
+/// A tab's network-quiet signal (`TabDriver::network_quiet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetQuiet {
+    /// No request younger than 1 s in flight, and none started or finished for the quiet window.
+    pub quiet: bool,
+    /// Requests younger than 1 s still in flight when it answered.
+    pub inflight: u32,
+    /// Time since a request last started or finished (or the document committed).
+    pub since_last: Duration,
+}
+
+/// Whether `TabDriver::network_quiet` tells a driver that watches requests only for this signal to stop watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetQuietDisarm {
+    /// Keep watching the tab.
+    Never,
+    /// Stop watching once the query answers with no requests in flight.
+    IfIdle,
+    /// Stop watching unconditionally once the query answers, even while requests remain in flight.
+    Always,
+}
+
 /// Protocol-agnostic control interface for one browser tab.
 ///
 /// Drivers own their internal frame tree, document ids, isolated worlds, and session routing.
@@ -841,13 +936,19 @@ pub trait TabDriver: Send + Sync {
     async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>>;
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()>;
     /// Reserves the generation for the next arm of file chooser interception.
-    fn prepare_file_chooser_interception(&self) -> FileChooserArm;
+    fn prepare_file_chooser_interception(&self) -> FileChooserArm {
+        FileChooserArm(0)
+    }
     /// Enables interception for `arm` on the tab and every attached child frame.
-    async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()>;
+    async fn arm_file_chooser_interception(&self, _arm: FileChooserArm) -> DriverResult<()> {
+        Err(DriverError::Unsupported("file chooser interception"))
+    }
     /// Disables interception for `arm`, unless a newer arm has replaced it.
-    async fn disarm_file_chooser_interception(&self, arm: FileChooserArm);
+    async fn disarm_file_chooser_interception(&self, _arm: FileChooserArm) {}
     /// The file chooser opened since interception was armed, waiting up to `timeout` for one.
-    async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>>;
+    async fn take_file_chooser(&self, _timeout: Duration) -> DriverResult<Option<FileChooser>> {
+        Err(DriverError::Unsupported("file chooser interception"))
+    }
 
     // --- Input & dialogs ---
 
@@ -881,6 +982,15 @@ pub trait TabDriver: Send + Sync {
     /// The page printed as PDF bytes, as the browser's print would lay it out.
     async fn print_pdf(&self, _options: PdfOptions) -> DriverResult<Vec<u8>> {
         Err(DriverError::Unsupported("printing to PDF"))
+    }
+
+    /// Waits up to `max` for the tab's network to go quiet: no request younger than 1 s in flight (main frame,
+    /// frames, scripts, fetch/XHR) and none started or finished for `quiet`. Answers at once when it already is;
+    /// at `max`, answers with `quiet: false`. `Unsupported` when the driver can't tell (an older extension, or a
+    /// document past the extension's watch window), so callers keep their own wait. `disarm`: whether a driver
+    /// that watches requests only for this signal should stop watching once it answers.
+    async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        Err(DriverError::Unsupported("network_quiet"))
     }
 
     fn capture(&self) -> &dyn CaptureDriver;
@@ -945,137 +1055,83 @@ impl GuardedTabDriver {
     }
 }
 
-#[async_trait]
-impl TabDriver for GuardedTabDriver {
-    fn events(&self) -> broadcast::Receiver<PageEvent> {
-        self.inner.events()
-    }
-
-    async fn frames(&self) -> DriverResult<Vec<Frame>> {
-        self.inner.frames().await
-    }
-
-    async fn navigate(&self, url: &str, referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
-        self.check_write("navigate")?;
-        if let Err(reason) = self.policy.check_navigation(url).await {
-            return Err(DriverError::Refused(reason));
+macro_rules! guarded_tab_driver {
+    (
+        read { $(async fn $rname:ident(&self $(, $rarg:ident : $rty:ty)*) $(-> $rret:ty)?;)* }
+        write { $($action:literal => async fn $wname:ident(&self $(, $warg:ident : $wty:ty)*) -> $wret:ty;)* }
+        custom { $($custom:tt)* }
+    ) => {
+        #[async_trait]
+        impl TabDriver for GuardedTabDriver {
+            fn events(&self) -> broadcast::Receiver<PageEvent> { self.inner.events() }
+            fn prepare_file_chooser_interception(&self) -> FileChooserArm { self.inner.prepare_file_chooser_interception() }
+            fn capture(&self) -> &dyn CaptureDriver { self.inner.capture() }
+            $(
+                async fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {
+                    self.inner.$rname($($rarg),*).await
+                }
+            )*
+            $(
+                async fn $wname(&self $(, $warg: $wty)*) -> $wret {
+                    self.check_write($action)?;
+                    self.inner.$wname($($warg),*).await
+                }
+            )*
+            $($custom)*
         }
-        self.inner.navigate(url, referrer).await
-    }
+    };
+}
 
-    async fn reload(&self, bypass_cache: bool) -> DriverResult<()> {
-        self.check_write("reload")?;
-        self.inner.reload(bypass_cache).await
-    }
-
-    async fn traverse_history(&self, delta: i32) -> DriverResult<bool> {
-        self.check_write("navigate")?;
-        self.inner.traverse_history(delta).await
-    }
-
-    async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
-        self.inner.evaluate(realm, expression, opts).await
-    }
-
-    async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval {
-        self.inner.call(on, function, args, opts).await
-    }
-
-    async fn release(&self, refs: Vec<RemoteRef>) {
-        self.inner.release(refs).await
-    }
-
-    async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef> {
-        self.inner.adopt(node, world).await
-    }
-
-    async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef> {
-        self.inner.frame_element(frame).await
-    }
-
-    async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
-        self.inner.content_frame(node).await
-    }
-
-    async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
-        self.check_write("upload")?;
-        self.inner.set_files(input, paths).await
-    }
-
-    fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-        self.inner.prepare_file_chooser_interception()
-    }
-
-    async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()> {
-        self.check_write("upload")?;
-        self.inner.arm_file_chooser_interception(arm).await
-    }
-
-    async fn disarm_file_chooser_interception(&self, arm: FileChooserArm) {
+guarded_tab_driver! {
+    read {
+        async fn frames(&self) -> DriverResult<Vec<Frame>>;
+        async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval;
+        async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval;
+        async fn release(&self, refs: Vec<RemoteRef>);
+        async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef>;
+        async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef>;
+        async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>>;
         // Turning interception off is cleanup, never input: a read-only tab must still be able to do it.
-        self.inner.disarm_file_chooser_interception(arm).await
+        async fn disarm_file_chooser_interception(&self, arm: FileChooserArm);
+        async fn viewport(&self) -> DriverResult<Viewport>;
+        async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image>;
+        async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()>;
+        async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>>;
+        async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet>;
     }
-
-    async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>> {
-        self.check_write("upload")?;
-        self.inner.take_file_chooser(timeout).await
+    write {
+        "reload"   => async fn reload(&self, bypass_cache: bool) -> DriverResult<()>;
+        "navigate" => async fn traverse_history(&self, delta: i32) -> DriverResult<bool>;
+        "upload"   => async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()>;
+        "upload"   => async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()>;
+        "upload"   => async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>>;
+        "key"      => async fn key(&self, event: KeyEvent) -> DriverResult<()>;
+        "type"     => async fn insert_text(&self, text: &str) -> DriverResult<()>;
+        "drag"     => async fn drag(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DriverResult<DragOutcome>;
+        "dialog"   => async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
     }
-
-    async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
-        if !matches!(event, PointerEvent::Wheel { .. }) {
-            self.check_write("pointer")?;
+    custom {
+        async fn navigate(&self, url: &str, referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
+            self.check_write("navigate")?;
+            if let Err(reason) = self.policy.check_navigation(url).await {
+                return Err(DriverError::Refused(reason));
+            }
+            self.inner.navigate(url, referrer).await
         }
-        self.inner.pointer(event).await
-    }
 
-    async fn key(&self, event: KeyEvent) -> DriverResult<()> {
-        self.check_write("key")?;
-        self.inner.key(event).await
-    }
+        async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
+            if !matches!(event, PointerEvent::Wheel { .. }) {
+                self.check_write("pointer")?;
+            }
+            self.inner.pointer(event).await
+        }
 
-    async fn insert_text(&self, text: &str) -> DriverResult<()> {
-        self.check_write("type")?;
-        self.inner.insert_text(text).await
-    }
-
-    async fn drag(
-        &self,
-        from: (f64, f64),
-        to: (f64, f64),
-        steps: &[PointerStep],
-        modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
-        self.check_write("drag")?;
-        self.inner.drag(from, to, steps, modifiers).await
-    }
-
-    async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()> {
-        self.check_write("dialog")?;
-        self.inner.answer_dialog(accept, text).await
-    }
-
-    async fn viewport(&self) -> DriverResult<Viewport> {
-        self.inner.viewport().await
-    }
-
-    async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
-        self.inner.screenshot(shot).await
-    }
-
-    async fn emulate(&self, change: Emulation) -> DriverResult<()> {
-        self.inner.emulate(change).await
-    }
-
-    async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()> {
-        self.inner.interrupt(frame).await
-    }
-
-    /// Reads the page like a screenshot, so read-only tabs may print too.
-    async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>> {
-        self.inner.print_pdf(options).await
-    }
-
-    fn capture(&self) -> &dyn CaptureDriver {
-        self.inner.capture()
+        /// Media emulation only changes how the page renders for reading, so read-only tabs may still use it.
+        async fn emulate(&self, change: Emulation) -> DriverResult<()> {
+            if !matches!(change, Emulation::Media(_)) {
+                self.check_write("emulate")?;
+            }
+            self.inner.emulate(change).await
+        }
     }
 }

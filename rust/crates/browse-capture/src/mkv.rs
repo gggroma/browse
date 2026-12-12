@@ -76,7 +76,7 @@ fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
     parts.concat()
 }
 
-pub use browse_core::image::jpeg_size;
+pub(crate) use browse_core::image::jpeg_size;
 
 pub struct MjpegWriter<W: Write + Seek> {
     out: W,
@@ -164,6 +164,11 @@ impl<W: Write + Seek> MjpegWriter<W> {
 
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// Where the last frame stops showing: the file's duration.
+    pub fn end_ms(&self) -> u64 {
+        self.end_ms
     }
 
     /// Fills in the segment size and duration and returns the output.

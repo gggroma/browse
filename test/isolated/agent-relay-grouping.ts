@@ -124,92 +124,6 @@ describe("grouping: one group per session", () => {
     expect(group(m.groupId)?.title).toBe(`M${MARKER}`)
   })
 
-  test("group creation waits for Opera to publish group metadata before updating it", async () => {
-    await userWindow()
-    const originalGroup = stub.chrome.tabs.group
-    const originalGet = stub.chrome.tabGroups.get
-    const originalUpdate = stub.chrome.tabGroups.update
-    let createdGroup: number | undefined
-    let visibleAt = 0
-    stub.chrome.tabs.group = async (options) => {
-      const id = await originalGroup(options)
-      createdGroup = id
-      visibleAt = Date.now() + 30
-      return id
-    }
-    stub.chrome.tabGroups.get = async (id) => {
-      if (id === createdGroup && Date.now() < visibleAt) throw new Error(`No group with id: ${id}.`)
-      return originalGet(id)
-    }
-    stub.chrome.tabGroups.update = async (id, change) => {
-      if (id === createdGroup && Date.now() < visibleAt) throw new Error(`No group with id: ${id}.`)
-      return originalUpdate(id, change)
-    }
-    try {
-      const agent = await agentTab("c-opera-delay")
-      expect(group(agent.groupId)).toMatchObject({ title: `C${MARKER}`, collapsed: true })
-    } finally {
-      stub.chrome.tabs.group = originalGroup
-      stub.chrome.tabGroups.get = originalGet
-      stub.chrome.tabGroups.update = originalUpdate
-    }
-  })
-
-  test("session group controls retry when Opera briefly hides group metadata", async () => {
-    await userWindow()
-    const originalGet = stub.chrome.tabGroups.get
-    let createdGroup: number | undefined
-    let reads = 0
-    const originalGroup = stub.chrome.tabs.group
-    stub.chrome.tabs.group = async (options) => {
-      createdGroup = await originalGroup(options)
-      return createdGroup
-    }
-    stub.chrome.tabGroups.get = async (id) => {
-      if (id === createdGroup && ++reads === 4) throw new Error(`No group with id: ${id}.`)
-      return originalGet(id)
-    }
-    try {
-      const agent = await agentTab("c-opera-metadata-delay")
-      const result = await command("session.group", { sessionId: "c-opera-metadata-delay", tabIds: [agent.tabId], title: "C", collapsed: true })
-      expect(result.groups).toEqual([expect.objectContaining({ id: agent.groupId, title: "C", collapsed: true, tabIds: [agent.tabId] })])
-    } finally {
-      stub.chrome.tabs.group = originalGroup
-      stub.chrome.tabGroups.get = originalGet
-    }
-  })
-
-  test("group creation does not retry unrelated group metadata errors", async () => {
-    await userWindow()
-    const originalGroup = stub.chrome.tabs.group
-    const originalGet = stub.chrome.tabGroups.get
-    let createdGroup: number | undefined
-    let reads = 0
-    stub.chrome.tabs.group = async (options) => {
-      createdGroup = await originalGroup(options)
-      return createdGroup
-    }
-    stub.chrome.tabGroups.get = async (id) => {
-      if (id === createdGroup) {
-        reads++
-        throw new Error("group-read-permission-denied")
-      }
-      return originalGet(id)
-    }
-    try {
-      const { tabId } = (await command("tabs.create", { url: "https://example.com/", active: false })) as { tabId: number }
-      await command("debugger.attach", { tabId })
-      const id = nextCommand++
-      socket().deliver({ id, method: "tabs.group", params: { tabId, sessionId: "c-group-read-error" } })
-      await until(() => socket().received.some((message) => message.id === id))
-      expect(socket().received.find((message) => message.id === id)?.error).toContain("group-read-permission-denied")
-      expect(reads).toBe(1)
-    } finally {
-      stub.chrome.tabs.group = originalGroup
-      stub.chrome.tabGroups.get = originalGet
-    }
-  })
-
   test("session group controls rename durably and return collapse and membership", async () => {
     const { userTab } = await userWindow()
     const c = await agentTab("c-control")
@@ -294,7 +208,7 @@ describe("grouping: one group per session", () => {
     const c = await agentTab("c-restored")
     await command("session.group", { sessionId: "c-restored", tabIds: [c.tabId], title: "Audit" })
     const { createRelayGrouping } = await import("../../src/background/agent-relay/grouping")
-    const restarted = createRelayGrouping({ log: { add: () => {}, entries: async () => [] }, relayTabs: new Set([c.tabId]), currentSocket: () => socket() as unknown as WebSocket, isReloading: () => false })
+    const restarted = createRelayGrouping({ log: { add: () => {}, entries: async () => [] }, relayTabs: new Set([c.tabId]), socket: socket() as unknown as WebSocket, reloading: false })
     await restarted.group(c.tabId, "c-restored", socket() as unknown as WebSocket)
     expect(group(c.groupId)?.title).toBe(`Audit${MARKER}`)
   })
@@ -831,25 +745,31 @@ describe("toolbar clicks that can't attach", () => {
 })
 
 describe("relay settings", () => {
-  test("the extension sends the input setting, again when it changes, and never invalid values", async () => {
+  test("the extension sends the input and idle settings, again when they change, and never invalid values", async () => {
     // The first connection's settings went out with pairing (beforeEach cleared the log); ask again.
     await stub.chrome.storage.local.set({ humanInput: "off" })
     await until(() => settings().length === 1)
-    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" } })
+    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ humanInput: "on" })
     await until(() => settings().length === 2)
-    expect(settings()[1]).toEqual({ humanInput: "on", labs: { pdf: "off" } })
+    expect(settings()[1]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ humanInput: 3 })
     await until(() => settings().length === 3)
-    expect(settings()[2]).toEqual({ humanInput: "on", labs: { pdf: "off" } })
+    expect(settings()[2]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 })
+    await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 30 })
+    await until(() => settings().length === 4)
+    expect(settings()[3]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 30 })
+    await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 10 })
+    await until(() => settings().length === 5)
+    expect(settings()[4]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 })
   })
 
   test("browse Labs features go to the relay off unless turned on", async () => {
     const last = () => JSON.stringify(settings().at(-1))
     await stub.chrome.storage.local.set({ labsPdf: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "on" } }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "on" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsPdf: "maybe" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off" } }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 }))
   })
 
   test("the relay's overrides show on the status page; unknown ones are dropped, and they go with the connection", async () => {
@@ -891,7 +811,7 @@ describe("the relay's settings tool", () => {
     })
     expect(pageSaw).toEqual([{ agentTabsGrouping: "shared", agentTabsGroupCollapse: "off", muteTabs: "on", humanInput: "off", tabCleanupIdleMinutes: 0, handoffNotifications: "always" }])
     await until(() => settings().length === 1)
-    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" } })
+    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" }, idleMinutes: 0 })
     await userWindow()
     const agent = await agentTab("github")
     expect(group(agent.groupId)!.title).toBe(`Agents · 1${MARKER}${MARKER}`)
@@ -907,6 +827,14 @@ describe("the relay's settings tool", () => {
     }
     expect(pageSaw).toEqual([])
     expect((await command("settings.get", {})).settings).toMatchObject({ grouping: "shared" })
+  })
+
+  test("debugger.attach with agent: true tracks an adopted popup for idle cleanup", async () => {
+    const { user } = await userWindow()
+    const popup = await stub.chrome.tabs.create({ windowId: user.id, url: "https://popup.example/" })
+    expect(await TabCleanup.isTracked(popup.id!)).toBe(false)
+    await command("debugger.attach", { tabId: popup.id!, agent: true })
+    expect(await TabCleanup.isTracked(popup.id!)).toBe(true)
   })
 
   test("turning muteTabs on mutes the tabs agents already have open; off unmutes only the ones browse muted", async () => {

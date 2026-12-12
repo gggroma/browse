@@ -79,16 +79,16 @@ fn describe(resolved: &Resolved, spec: &Spec) -> String {
 /// enabled and editable. When the element detaches or re-renders it resolves the spec again and checks the new
 /// element, until the deadline, and returns the element it checked, which is the one to write to. force does no
 /// check and just returns the element.
-pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<Resolved> {
+pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<(Resolved, Option<Point>)> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
         let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
         if force {
-            return Ok(resolved);
+            return Ok((resolved, None));
         }
         let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
         match reach(page, input, &resolved, deadline, options, false).await {
-            Ok(_) => return Ok(resolved),
+            Ok(point) => return Ok((resolved, point)),
             Err(Prepare::Detached) if Instant::now() < deadline => {
                 tokio::time::sleep(RETRY).await;
                 continue;
@@ -149,16 +149,37 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             scroll_into_view(page, input, element).await?;
             continue;
         }
-        let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
+        let center = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
         if !point["inViewport"].as_bool().unwrap_or(true) {
-            let _ = page.call_element(element, "scrollIntoView", vec![], true).await;
+            let _ = page.scroll_element_into_view(element).await;
         }
-        let (page_point, chain) = to_page(page, element, local).await?;
+        let scattered = input.human() && options.position.is_none();
+        let candidate = match (scattered, point["width"].as_f64(), point["height"].as_f64()) {
+            (true, Some(width), Some(height)) if width > 0.0 && height > 0.0 => input.aim_in_box(center, width, height),
+            _ => center,
+        };
+        let (mut page_point, chain) = page.offset_to_page(element, candidate).await?;
         if !options.hit_test || options.force {
+            if scattered {
+                input.mark_aimed(page_point);
+            }
             return Ok(Some(page_point));
         }
-        match hit_test(page, element, local, &chain).await? {
-            None => return Ok(Some(page_point)),
+        let mut hit = hit_test(page, element, candidate, &chain).await?;
+        if hit.is_some() && candidate != center {
+            let (center_page, center_chain) = page.offset_to_page(element, center).await?;
+            if hit_test(page, element, center, &center_chain).await?.is_none() {
+                page_point = center_page;
+                hit = None;
+            }
+        }
+        match hit {
+            None => {
+                if scattered {
+                    input.mark_aimed(page_point);
+                }
+                return Ok(Some(page_point));
+            }
             Some(cover) => {
                 hit_attempts += 1;
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
@@ -172,26 +193,6 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             }
         }
     }
-}
-
-/// The iframe owners between an element's frame and the page, innermost first, with each frame's offset in its parent.
-async fn to_page(page: &Arc<TabPage>, element: &Element, local: Point) -> Result<(Point, Vec<(Element, Point)>)> {
-    let main = page.main_frame();
-    let mut chain = Vec::new();
-    let mut frame = element.frame.clone();
-    let mut point = local;
-    while frame != main {
-        let owner = page.frame_owner(&frame).await?;
-        let offset = page.call_element(&owner, "frameOffset", vec![], false).await?;
-        let offset = Point { x: offset["x"].as_f64().unwrap_or(0.0), y: offset["y"].as_f64().unwrap_or(0.0) };
-        point = Point { x: point.x + offset.x, y: point.y + offset.y };
-        frame = owner.frame.clone();
-        chain.push((owner, point));
-        if chain.len() > 16 {
-            bail!("iframes nested too deeply");
-        }
-    }
-    Ok((point, chain))
 }
 
 async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
@@ -217,8 +218,7 @@ pub async fn scroll_into_view(page: &Arc<TabPage>, input: &mut Input<'_>, elemen
     if input.human() && element.frame == page.main_frame() {
         human_scroll(page, input, element).await?;
     }
-    page.call_element(element, "scrollIntoView", vec![], false).await?;
-    Ok(())
+    page.scroll_element_into_view(element).await
 }
 
 async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Element) -> Result<()> {

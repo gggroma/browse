@@ -54,7 +54,7 @@ test("MCP session_group routes only owned physical tabs and preserves read-only 
     const prepared = await call("session_new_grouped", { id: "c-ready", title: "C", browser: "opera-test" })
     expect(prepared.isError, JSON.stringify(prepared)).toBe(false)
     expect(JSON.stringify(prepared)).toContain('"browser":"opera-test"')
-    expect(extension.commands.filter(c => c.method === "tabs.group").at(-1)?.params).toEqual({ tabId: 101, sessionId: "c-ready" })
+    expect(extension.commands.filter(c => c.method === "tabs.group").at(-1)?.params).toEqual({ tabId: 101, sessionId: "c-ready", forceSession: true })
     expect(extension.commands.filter(c => c.method === "session.group").at(-1)?.params).toEqual({
       sessionId: "c-ready", title: "C", collapsed: true, tabIds: [101],
     })

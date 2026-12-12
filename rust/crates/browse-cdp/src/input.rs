@@ -1,7 +1,11 @@
 //! CDP input translation: maps DOM `KeyEvent` / `PointerEvent` to CDP `Input.dispatchKeyEvent` /
 //! `Input.dispatchMouseEvent` parameters (Windows virtual key codes, key location, macOS editing commands).
 
-use browse_core::{KeyEvent, Modifiers, MouseButton};
+use std::time::Duration;
+
+use browse_core::{DragOutcome, DriverResult, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver};
+
+use crate::wire::map_cdp_error;
 use serde_json::{Value, json};
 
 pub(crate) fn button_bit(button: MouseButton) -> i64 {
@@ -117,6 +121,63 @@ fn mac_command(modifiers: Modifiers, code: &str) -> Option<&'static str> {
     })
 }
 
+/// The character a US-layout physical key produces without Shift, for CDP `unmodifiedText`.
+fn unmodified_text<'a>(code: &str, text: &'a str) -> &'a str {
+    if text.is_empty() {
+        return "";
+    }
+    match code {
+        "KeyA" => "a",
+        "KeyB" => "b",
+        "KeyC" => "c",
+        "KeyD" => "d",
+        "KeyE" => "e",
+        "KeyF" => "f",
+        "KeyG" => "g",
+        "KeyH" => "h",
+        "KeyI" => "i",
+        "KeyJ" => "j",
+        "KeyK" => "k",
+        "KeyL" => "l",
+        "KeyM" => "m",
+        "KeyN" => "n",
+        "KeyO" => "o",
+        "KeyP" => "p",
+        "KeyQ" => "q",
+        "KeyR" => "r",
+        "KeyS" => "s",
+        "KeyT" => "t",
+        "KeyU" => "u",
+        "KeyV" => "v",
+        "KeyW" => "w",
+        "KeyX" => "x",
+        "KeyY" => "y",
+        "KeyZ" => "z",
+        "Digit0" => "0",
+        "Digit1" => "1",
+        "Digit2" => "2",
+        "Digit3" => "3",
+        "Digit4" => "4",
+        "Digit5" => "5",
+        "Digit6" => "6",
+        "Digit7" => "7",
+        "Digit8" => "8",
+        "Digit9" => "9",
+        "Backquote" => "`",
+        "Minus" => "-",
+        "Equal" => "=",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Backslash" => "\\",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        _ => text,
+    }
+}
+
 pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
     let (vk, location) = windows_vk(&event.code, &event.key);
     let modifiers = event.modifiers.bits() as i64;
@@ -143,7 +204,7 @@ pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
         "code": event.code,
         "key": event.key,
         "text": text,
-        "unmodifiedText": text,
+        "unmodifiedText": unmodified_text(&event.code, text),
         "location": location,
         "autoRepeat": false,
         "isKeypad": false,
@@ -154,4 +215,200 @@ pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
         params["commands"] = json!([command]);
     }
     params
+}
+
+impl crate::CdpTabDriver {
+    async fn send_mouse(&self, params: Value) -> DriverResult<()> {
+        self.shared
+            .cdp
+            .send("Input.dispatchMouseEvent", params, None)
+            .await
+            .map_err(map_cdp_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
+        let params = match event {
+            PointerEvent::Move { x, y, modifiers } => {
+                let buttons = self.shared.state.lock().unwrap().buttons;
+                json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                    "button": pressed_button(buttons),
+                    "buttons": buttons,
+                    "modifiers": modifiers.bits() as i64,
+                    // A real pointer only reports pressure while a button is held down.
+                    "force": if buttons != 0 { 0.5 } else { 0.0 },
+                })
+            }
+            PointerEvent::Down { x, y, button, click_count, modifiers } => {
+                let buttons = {
+                    let mut st = self.shared.state.lock().unwrap();
+                    st.buttons |= button_bit(button);
+                    st.buttons
+                };
+                json!({
+                    "type": "mousePressed",
+                    "x": x,
+                    "y": y,
+                    "button": button.as_str(),
+                    "buttons": buttons,
+                    "clickCount": click_count as i64,
+                    "modifiers": modifiers.bits() as i64,
+                    // A pressed pointer reports real pressure; 0 is the synthetic-event tell.
+                    "force": 0.5,
+                })
+            }
+            PointerEvent::Up { x, y, button, click_count, modifiers } => {
+                let buttons = {
+                    let mut st = self.shared.state.lock().unwrap();
+                    st.buttons &= !button_bit(button);
+                    st.buttons
+                };
+                json!({
+                    "type": "mouseReleased",
+                    "x": x,
+                    "y": y,
+                    "button": button.as_str(),
+                    "buttons": buttons,
+                    "clickCount": click_count as i64,
+                    "modifiers": modifiers.bits() as i64,
+                    // A released pointer carries no pressure.
+                    "force": 0.0,
+                })
+            }
+            PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => json!({
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "deltaX": delta_x,
+                "deltaY": delta_y,
+                "modifiers": modifiers.bits() as i64,
+            }),
+        };
+        self.send_mouse(params).await
+    }
+
+    pub(crate) async fn dispatch_drag(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: &[PointerStep],
+        modifiers: Modifiers,
+    ) -> DriverResult<DragOutcome> {
+        self.shared.state.lock().unwrap().drag_data = None;
+        let _ = self
+            .shared
+            .cdp
+            .send("Input.setInterceptDrags", json!({ "enabled": true }), None)
+            .await;
+        self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await?;
+        self.pointer(PointerEvent::Down {
+            x: from.0,
+            y: from.1,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers,
+        })
+        .await?;
+        let nudge = (
+            from.0 + (to.0 - from.0).signum() * 5.0,
+            from.1 + (to.1 - from.1).signum() * 5.0,
+        );
+        self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await?;
+
+        let mut rx = self.shared.drag_watch.subscribe();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(150),
+            rx.wait_for(|_| self.shared.state.lock().unwrap().drag_data.is_some()),
+        )
+        .await;
+        let _ = self
+            .shared
+            .cdp
+            .send("Input.setInterceptDrags", json!({ "enabled": false }), None)
+            .await;
+
+        let data = self.shared.state.lock().unwrap().drag_data.take();
+        for step in steps {
+            if step.delay_ms > 0.0 {
+                tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
+            }
+            self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
+        }
+        self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
+
+        let outcome = if let Some(data) = data {
+            for kind in ["dragEnter", "dragOver", "drop"] {
+                self.shared
+                    .cdp
+                    .send(
+                        "Input.dispatchDragEvent",
+                        json!({
+                            "type": kind,
+                            "x": to.0,
+                            "y": to.1,
+                            "data": data,
+                            "modifiers": modifiers.bits() as i64,
+                        }),
+                        None,
+                    )
+                    .await
+                    .map_err(map_cdp_error)?;
+            }
+            DragOutcome::Dropped
+        } else {
+            DragOutcome::NotDraggable
+        };
+        self.pointer(PointerEvent::Up {
+            x: to.0,
+            y: to.1,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers,
+        })
+        .await?;
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_down(key: &str, code: &str, text: &str, modifiers: Modifiers) -> Value {
+        key_event_params(&KeyEvent {
+            down: true,
+            key: key.into(),
+            code: code.into(),
+            text: text.into(),
+            modifiers,
+            mac: false,
+        })
+    }
+
+    #[test]
+    fn shifted_keys_send_unshifted_unmodified_text() {
+        let bang = key_down("!", "Digit1", "!", Modifiers::SHIFT);
+        assert_eq!(bang["text"], "!");
+        assert_eq!(bang["unmodifiedText"], "1");
+
+        let upper_a = key_down("A", "KeyA", "A", Modifiers::SHIFT);
+        assert_eq!(upper_a["text"], "A");
+        assert_eq!(upper_a["unmodifiedText"], "a");
+
+        let qmark = key_down("?", "Slash", "?", Modifiers::SHIFT);
+        assert_eq!(qmark["text"], "?");
+        assert_eq!(qmark["unmodifiedText"], "/");
+
+        let lower_a = key_down("a", "KeyA", "a", Modifiers::NONE);
+        assert_eq!(lower_a["text"], "a");
+        assert_eq!(lower_a["unmodifiedText"], "a");
+
+        let ctrl_a = key_down("a", "KeyA", "a", Modifiers::CONTROL);
+        assert_eq!(ctrl_a["type"], "rawKeyDown");
+        assert_eq!(ctrl_a["text"], "");
+        assert_eq!(ctrl_a["unmodifiedText"], "");
+    }
 }

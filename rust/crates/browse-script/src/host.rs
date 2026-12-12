@@ -3,7 +3,7 @@
 //! keeps the overall timeout (paused while a handoff waits on the user), and collects logs, images and what happened
 //! to the page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,10 +18,46 @@ use crate::files;
 
 const MAX_LOGS: usize = 200;
 const MAX_LOG_CHARS: usize = 2_000;
+/// Caps concurrent in-flight tool calls launched by one script (e.g. `Promise.all` loops).
+const MAX_INFLIGHT_TOOLS: usize = 16;
+/// Bounds how many screenshots one `execute` run keeps in memory (returned results already cap at 20).
+const MAX_RETAINED_IMAGES: usize = 32;
+const MAX_RETAINED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct Image {
     pub mime_type: String,
     pub data: String,
+}
+
+/// Sliding-window buffer of images produced during one execute run, evicting the oldest once count or bytes exceed cap.
+#[derive(Default)]
+pub struct ImageStore {
+    base: usize,
+    items: VecDeque<Image>,
+    bytes: usize,
+}
+
+impl ImageStore {
+    pub fn push(&mut self, image: Image) -> usize {
+        let id = self.base + self.items.len();
+        self.bytes += image.data.len();
+        self.items.push_back(image);
+        while self.items.len() > MAX_RETAINED_IMAGES || (self.bytes > MAX_RETAINED_IMAGE_BYTES && self.items.len() > 1) {
+            if let Some(removed) = self.items.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.data.len());
+                self.base += 1;
+            }
+        }
+        id
+    }
+
+    pub fn get(&self, id: usize) -> Option<&Image> {
+        self.items.get(id.checked_sub(self.base)?)
+    }
+
+    pub fn was_evicted(&self, id: usize) -> bool {
+        id < self.base
+    }
 }
 
 #[derive(Default)]
@@ -42,7 +78,7 @@ pub struct Outcome {
     pub logs: Vec<(String, String)>,
     pub dropped_logs: usize,
     pub warnings: Vec<String>,
-    pub images: Vec<Image>,
+    pub images: ImageStore,
     pub aftermath: Aftermath,
 }
 
@@ -53,7 +89,7 @@ struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -66,7 +102,7 @@ impl Host {
     pub async fn run(&self, job: Job) -> Outcome {
         let timeout_ms = job.timeout_ms;
         let job_tab = job.tab;
-        let mut outcome = Outcome { finished: None, timed_out: None, logs: Vec::new(), dropped_logs: 0, warnings: Vec::new(), images: Vec::new(), aftermath: Aftermath::default() };
+        let mut outcome = Outcome { finished: None, timed_out: None, logs: Vec::new(), dropped_logs: 0, warnings: Vec::new(), images: ImageStore::default(), aftermath: Aftermath::default() };
         outcome.aftermath.start_url = self.current_url(job.tab).await;
         let (to_host, mut from_engine) = tokio::sync::mpsc::unbounded_channel::<ToHost>();
         let (to_engine, settles) = std::sync::mpsc::channel::<Settle>();
@@ -77,6 +113,7 @@ impl Host {
             return outcome;
         }
         let mut inflight: FuturesUnordered<Pending> = FuturesUnordered::new();
+        let tool_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_TOOLS));
         let mut deadline = (timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
         let mut waiting_on_user = 0usize;
         let mut paused_at: Option<Instant> = None;
@@ -88,18 +125,35 @@ impl Host {
             tokio::select! {
                 message = from_engine.recv() => match message {
                     Some(ToHost::Async { id, op, payload }) => {
-                        if is_handoff(&op, &payload) {
+                        let user = is_handoff(&op, &payload);
+                        if user {
                             waiting_on_user += 1;
                             paused_at.get_or_insert_with(Instant::now);
                         }
                         let ctx = self.ctx.clone();
                         let tools = self.tools.clone();
-                        let user = is_handoff(&op, &payload);
-                        inflight.push(Box::pin(async move { (id, run_async(ctx, tools, &op, payload).await, user) }));
+                        let slots = tool_slots.clone();
+                        inflight.push(Box::pin(async move {
+                            let _permit = if op == "tool" && !user { slots.acquire_owned().await.ok() } else { None };
+                            (id, run_async(ctx, tools, &op, payload).await, user)
+                        }));
                     }
                     Some(ToHost::Sync { op, payload, reply }) => {
-                        let result = self.run_sync(&op, payload, &mut outcome).await;
-                        let _ = reply.send(result);
+                        let timed = match (deadline, waiting_on_user) {
+                            (Some(until), 0) => tokio::time::timeout_at(until, self.run_sync(&op, payload, &mut outcome)).await.ok(),
+                            _ => Some(self.run_sync(&op, payload, &mut outcome).await),
+                        };
+                        match timed {
+                            Some(result) => {
+                                let _ = reply.send(result);
+                            }
+                            None => {
+                                cancel.store(true, Ordering::Release);
+                                outcome.timed_out = Some(timeout_ms);
+                                let _ = reply.send(Err("execute timed out".into()));
+                                break;
+                            }
+                        }
                     }
                     Some(ToHost::Log { level, text }) => self.log(&mut outcome, level, text),
                     Some(ToHost::Done(finished)) => {
@@ -121,7 +175,7 @@ impl Host {
                     let _ = to_engine.send(Settle { id, result });
                 }
                 _ = tokio::time::sleep_until(sleep_until), if deadline.is_some() && waiting_on_user == 0 => {
-                    cancel.store(true, Ordering::Relaxed);
+                    cancel.store(true, Ordering::Release);
                     outcome.timed_out = Some(timeout_ms);
                     break;
                 }
@@ -188,8 +242,8 @@ impl Host {
                 let mime_type = image["mimeType"].as_str().unwrap_or("image/png").to_string();
                 let data = image["data"].as_str().unwrap_or_default().to_string();
                 let size = data.len() * 3 / 4;
-                ids.push(json!({ "id": outcome.images.len(), "mimeType": mime_type, "size": size }));
-                outcome.images.push(Image { mime_type, data });
+                let id = outcome.images.push(Image { mime_type: mime_type.clone(), data });
+                ids.push(json!({ "id": id, "mimeType": mime_type, "size": size }));
             }
             map.insert("images".into(), Value::Array(ids));
         }
@@ -237,9 +291,21 @@ impl Host {
             }
             "image" => {
                 let id = payload["id"].as_u64().unwrap_or(u64::MAX) as usize;
-                outcome.images.get(id).map(|image| Value::String(image.data.clone())).ok_or_else(|| "no such image".into())
+                if let Some(image) = outcome.images.get(id) {
+                    Ok(Value::String(image.data.clone()))
+                } else if outcome.images.was_evicted(id) {
+                    Err("image was evicted after exceeding the per-execute image buffer; save screenshots to disk or return fewer images".into())
+                } else {
+                    Err("no such image".into())
+                }
             }
-            "files" => files::run(&self.ctx.file_roots, &payload).map_err(|e| format!("{e:#}")),
+            "files" => {
+                let roots = self.ctx.file_roots.clone();
+                tokio::task::spawn_blocking(move || files::run(&roots, &payload))
+                    .await
+                    .map_err(|e| format!("file operation failed: {e}"))?
+                    .map_err(|e| format!("{e:#}"))
+            }
             other => Err(format!("unknown operation {other}")),
         }
     }

@@ -1,8 +1,9 @@
 //! `browse mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) that forwards to the relay and nothing more. It
 //! speaks both protocol eras: a pre-2026 client opens with `initialize` (the newest revision it offers), and a
 //! 2026-07-28 client skips the handshake, probes with `server/discover` and then sends the per-request `_meta` envelope
-//! on every call. It passes the client's `clientInfo.name` along (browse_core::CLIENT_HEADER), and the relay decides
-//! the tools and instructions that client gets.
+//! on every call. It passes the client's `clientInfo.name` along (browse_core::CLIENT_HEADER), and the tools it was
+//! started with `--tools plain|execute|all` for (browse_core::TOOLS_HEADER), and the relay decides the tools and
+//! instructions that client gets.
 //!
 //! A pooled server can serve several agent sessions of a client at once. Tabs are addressed by the ids the relay hands
 //! out, so a call works with any tab id or group label it was given.
@@ -49,13 +50,41 @@ struct Pending {
     cancelled: bool,
 }
 
-pub fn run() -> anyhow::Result<()> {
+/// The surface `browse mcp --tools <plain|execute|all>` (or `--tools=<...>`) asks for, lowercased. Other arguments are
+/// left alone, as they always were.
+fn requested_tools(args: &[String]) -> anyhow::Result<Option<String>> {
+    let mut requested = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.strip_prefix("--tools") {
+            Some("") => args.next().map(String::as_str),
+            Some(rest) => match rest.strip_prefix('=') {
+                Some(value) => Some(value),
+                None => continue,
+            },
+            None => continue,
+        };
+        match value.and_then(browse_relay::surface::Surface::parse) {
+            Some(_) => requested = value.map(|v| v.trim().to_ascii_lowercase()),
+            None => anyhow::bail!("--tools takes plain, execute or all"),
+        }
+    }
+    Ok(requested)
+}
+
+pub fn run(args: &[String]) -> anyhow::Result<()> {
+    let requested = requested_tools(args)?;
+    let tools = requested.as_deref();
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let running = Arc::new(Running::default());
     let noted = Arc::new(AtomicBool::new(false));
     let mut client = String::new();
     let mut modern = false;
     let mut skills = false;
+    // The skill file this connection was given, so the entry and every read of it agree for as long as the client
+    // keeps the entry (it lists skills once). The relay can change in between: an update, or a slow answer that
+    // falls back to this build's instructions.
+    let mut skill: Option<(String, String)> = None;
     let mut line = String::new();
     let mut stdin = std::io::stdin().lock();
     loop {
@@ -98,6 +127,7 @@ pub fn run() -> anyhow::Result<()> {
                 // The handshake is the older era's: whatever probe came before, this connection's results keep the
                 // initialize shape from here on.
                 modern = false;
+                skill = None;
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
                 let version = PROTOCOLS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOLS[0]);
                 client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -108,7 +138,7 @@ pub fn run() -> anyhow::Result<()> {
                     "serverInfo": {"name": "browse", "version": VERSION},
                 });
                 if !skills {
-                    result["instructions"] = json!(relay::instructions(&client));
+                    result["instructions"] = json!(relay::instructions(&client, tools));
                 }
                 reply(&out, id, result);
             }
@@ -125,13 +155,13 @@ pub fn run() -> anyhow::Result<()> {
                     "_meta": { META_SERVER: {"name": "browse", "version": VERSION} },
                 });
                 if !skills {
-                    result["instructions"] = json!(relay::instructions(&client));
+                    result["instructions"] = json!(relay::instructions(&client, tools));
                 }
                 reply(&out, id, result);
             }
             "ping" => reply(&out, id, if modern { json!({ "resultType": "complete" }) } else { json!({}) }),
             "tools/list" => {
-                let tools = relay::specs(Some(&client));
+                let tools = relay::specs(Some(&client), tools);
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
@@ -170,14 +200,21 @@ pub fn run() -> anyhow::Result<()> {
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
                 Some(SKILL_URI) if skills => {
-                    let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": skill_file(&client) }] });
+                    let text = frozen(&mut skill, &client, || skill_file(&client, tools)).to_string();
+                    let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": text }] });
                     reply(&out, id, if modern { cached(result) } else { result });
                 }
                 uri => unknown(&out, id, uri),
             },
-            "skills/list" if skills => reply(&out, id, listed(json!({ "skills": [skill_entry(&client)] }))),
+            "skills/list" if skills => {
+                let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client, tools)));
+                reply(&out, id, listed(json!({ "skills": [entry] })));
+            }
             "skills/get" if skills => match params.get("uri").and_then(Value::as_str) {
-                Some(SKILL_URI) => reply(&out, id, cached(json!({ "skill": skill_entry(&client) }))),
+                Some(SKILL_URI) => {
+                    let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client, tools)));
+                    reply(&out, id, cached(json!({ "skill": entry })));
+                }
                 uri => unknown(&out, id, uri),
             },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
@@ -203,13 +240,25 @@ fn capabilities(tools: Value, skills: bool) -> Value {
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
-fn skill_file(client: &str) -> String {
-    format!("---\nname: browse\ndescription: {SKILL_DESCRIPTION}\n---\n\n{}\n", relay::instructions(client).trim_end())
+fn skill_file(client: &str, tools: Option<&str>) -> String {
+    format!(
+        "---\nname: browse\ndescription: {}\n---\n\n{}\n",
+        serde_json::to_string(SKILL_DESCRIPTION).expect("skill description is a valid JSON string"),
+        relay::instructions(client, tools).trim_end()
+    )
 }
 
-fn skill_entry(client: &str) -> Value {
+/// The skill file kept for `client`, built the first time it's asked for. A different client name on a pooled
+/// connection gets its own.
+fn frozen<'a>(kept: &'a mut Option<(String, String)>, client: &str, build: impl FnOnce() -> String) -> &'a str {
+    if kept.as_ref().is_none_or(|(owner, _)| owner != client) {
+        *kept = Some((client.to_string(), build()));
+    }
+    kept.as_ref().map(|(_, file)| file.as_str()).unwrap_or_default()
+}
+
+fn skill_entry(file: &str) -> Value {
     use sha2::{Digest, Sha256};
-    let file = skill_file(client);
     let digest: String = Sha256::digest(file.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     json!({
         "uri": SKILL_URI,
@@ -279,10 +328,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tools_flag_picks_the_surface() {
+        let args = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        assert_eq!(requested_tools(&args(&[])).unwrap(), None);
+        assert_eq!(requested_tools(&args(&["--tools", "plain"])).unwrap().as_deref(), Some("plain"));
+        assert_eq!(requested_tools(&args(&["--tools=Execute"])).unwrap().as_deref(), Some("execute"));
+        assert_eq!(requested_tools(&args(&["--other", "--tools", "all"])).unwrap().as_deref(), Some("all"));
+        assert!(requested_tools(&args(&["--tools"])).is_err());
+        assert!(requested_tools(&args(&["--tools", "some"])).is_err());
+    }
+
+    #[test]
     fn modern_lists_carry_the_era_fields() {
         let value = listed(json!({ "tools": [] }));
         assert_eq!(value["resultType"], "complete");
         assert_eq!(value["ttlMs"], 0);
         assert_eq!(value["cacheScope"], "private");
+    }
+
+    #[test]
+    fn the_skill_file_stays_the_one_listed() {
+        let mut kept = None;
+        let listed = skill_entry(frozen(&mut kept, "opencode", || "listed".into()));
+        // The relay answers with other instructions by the time the client reads the file.
+        let read = frozen(&mut kept, "opencode", || "changed".into()).to_string();
+        assert_eq!(read, "listed");
+        assert_eq!(listed["resources"][0]["size"], read.len());
+        assert_eq!(frozen(&mut kept, "cursor", || "other client".into()), "other client");
     }
 }

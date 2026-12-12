@@ -49,7 +49,17 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "debugger.attached" => {
             if let Some(tab) = tab {
-                relay.queue_inventory(link, tab, params.get("agent") == Some(&Value::Bool(true)));
+                relay.queue_inventory(
+                    link,
+                    tab,
+                    params.get("agent") == Some(&Value::Bool(true)),
+                    params.get("active").and_then(Value::as_bool),
+                );
+            }
+        }
+        "tabs.active" => {
+            if let (Some(tab), Some(active)) = (tab, params.get("active").and_then(Value::as_bool)) {
+                relay.set_tab_active(tab, active);
             }
         }
         "toolbar.clicked" => {
@@ -66,8 +76,13 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "pageStatus.requested" => {
             if let Some(tab) = tab {
-                if let Some(presented) = relay.st().presented.get_mut(&tab) {
-                    presented.status = None;
+                {
+                    let mut st = relay.st();
+                    let epoch = st.next_epoch();
+                    if let Some(presented) = st.presented.get_mut(&tab) {
+                        presented.epoch = epoch;
+                        presented.status = None;
+                    }
                 }
                 relay.refresh_presentation(tab, false);
             }

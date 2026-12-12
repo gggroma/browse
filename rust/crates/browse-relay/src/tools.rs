@@ -115,10 +115,20 @@ impl Tool for TabsTool {
                         bail!("{id} is being opened by another call. Try again in a moment.");
                     }
                 }
-                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
-                if let Some(id) = &chosen {
-                    relay.st().release_chosen(id);
+                struct ChosenGuard<'a> {
+                    relay: &'a Relay,
+                    chosen: Option<String>,
                 }
+                impl Drop for ChosenGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(id) = self.chosen.take() {
+                            self.relay.st().release_chosen(&id);
+                        }
+                    }
+                }
+                let chosen_guard = ChosenGuard { relay: &relay, chosen: chosen.clone() };
+                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
+                drop(chosen_guard);
                 let tab = opened?;
                 relay.note_call_tab(tab);
                 let info = {
@@ -140,12 +150,15 @@ impl Tool for TabsTool {
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
 async fn refresh_titles(relay: &Arc<Relay>) {
     crate::drivers::refresh_direct_titles(relay).await;
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.backend.is_direct()).map(|t| t.id).collect();
+    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id).collect();
     let lookups = tabs.into_iter().map(|tab| async move { (tab, relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await) });
+    let mut unanswered = Vec::new();
     for (tab, result) in futures_util::future::join_all(lookups).await {
-        if let Ok(result) = result
-            && let Some(entry) = relay.st().tabs.get_mut(&tab)
-        {
+        let Ok(result) = result else {
+            unanswered.push(tab);
+            continue;
+        };
+        if let Some(entry) = relay.st().tabs.get_mut(&tab) {
             // A tab on another extension's page reports no url; keep the one browse last knew.
             if let Some(url) = result["targetInfo"]["url"].as_str().filter(|url| !url.is_empty()) {
                 entry.url = url.to_string();
@@ -153,6 +166,17 @@ async fn refresh_titles(relay: &Arc<Relay>) {
             if let Some(title) = result["targetInfo"]["title"].as_str() {
                 entry.title = title.to_string();
             }
+        }
+    }
+    // A tab whose debugger is detached (a password manager's prompt during a handoff) can't answer through CDP and
+    // sends no navigation events; the browser's tab list still knows where it is, without attaching again.
+    if unanswered.is_empty() {
+        return;
+    }
+    for (tab, (url, title)) in relay.tab_pages(&unanswered).await {
+        if let Some(entry) = relay.st().tabs.get_mut(&tab) {
+            entry.url = url;
+            entry.title = title;
         }
     }
 }
@@ -338,7 +362,7 @@ impl Tool for StatusTool {
             name: "status".into(),
             description: "Report the relay, the connected browsers (ids to pass as `browser` when opening a tab), pairing state and what to do when no browser is connected (`nextStep`), and the tabs you can use.".into(),
             input_schema: object(json!({}), &[]),
-            output_schema: Some(browse_core::output_schema(json!({ "connected": { "type": "boolean" }, "pairingState": { "type": "string" }, "nextStep": { "description": "What to do when no browser is connected, or null" }, "browsers": { "type": "array" }, "tabs": { "type": "array" } }), &["connected"])),
+            output_schema: Some(browse_core::output_schema(json!({ "connected": { "type": "boolean" }, "pairingState": { "type": "string" }, "nextStep": { "description": "What to do when no browser is connected, or null" }, "tabs": { "type": "array" } }), &["connected"])),
         }
     }
 
@@ -420,7 +444,11 @@ impl Tool for SettingsTool {
         let after = if writable.is_empty() {
             before.clone()
         } else {
-            read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?
+            let after = read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?;
+            if link.idle_ttl().is_some() {
+                link.set_idle_ttl(crate::settings::idle_ttl(&after));
+            }
+            after
         };
         crate::rlog!("settings.set", changes = writable.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().join(","));
         Ok(json_output(crate::settings::describe_changes(&before, &after, &requested)))

@@ -8,8 +8,9 @@
   <img src="assets/banner-light.png" alt="browse: let your AI agents use your real browser. An isometric desk computer whose screen shows a web browser with an agent's tab group, cabled to a small relay box.">
 </picture>
 
-Let your AI agents use your real browser: your tabs, your logins, your extensions. A small native MCP server and a
-Chromium extension, for [OpenCode](https://opencode.ai), Claude Code, Codex, Cursor and any other MCP client.
+Let your AI agents use your real browser: your tabs, your logins, your extensions. A small native MCP server, with a
+Chromium extension and direct WebDriver BiDi support for Firefox-family browsers (beta), for
+[OpenCode](https://opencode.ai), Claude Code, Codex, Cursor and any other MCP client.
 
 ---
 
@@ -17,7 +18,8 @@ Agents get a `browse` MCP server. They open tabs in the background, read pages, 
 capture network traffic and record the screen, in tabs grouped out of your way. When it's your turn (a login, a 2FA
 prompt, a payment), they hand the tab back to you and continue once you click **Continue**.
 
-It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium.
+It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium (via the extension), and in Firefox, Firefox
+Developer Edition and Firefox Nightly (beta, directly over WebDriver BiDi, no extension needed).
 
 ## Install
 
@@ -136,6 +138,28 @@ prints a one-time code (`XXXX-XXXX`, good for 10 minutes) and waits. Open **Exte
 **advanced** (or click **Pair with a code**), enter the code under **Pairing code** and click **Connect**. `browse pair
 --list` shows paired browsers; `browse pair --revoke <browser>` unpairs one.
 
+### Firefox (beta)
+
+Firefox support is in beta: browse connects directly over WebDriver BiDi (no extension needed), so it may still have
+rough edges. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
+
+```sh
+browse firefox                    # connect your real Firefox profile (starts it with remote control if closed)
+browse firefox --relaunch         # restart an already-open Firefox with remote control (tabs restore; private windows don't)
+browse firefox --dedicated        # open a separate clean browse profile instead of touching your running Firefox
+browse firefox --headless         # dedicated headless profile (browse disconnect quits it)
+browse firefox --app nightly      # pick a specific app (firefox, dev, nightly, or a path)
+browse disconnect                 # disconnect a directly driven browser
+```
+
+You can also pass `--firefox` to `browse install` to connect a Firefox-family browser instead of the Chrome extension.
+While browse drives Firefox, Firefox shows a robot icon in the address bar and pages see `navigator.webdriver = true`.
+Both Chrome (extension) and Firefox (BiDi) can be connected at the same time; pass `browser` to `navigate` or `tabs new`
+(from `status`) to pick one.
+
+`newWindow`, `windowOf`, labelled tabs following their label's window, and `OPENCODE_BROWSER_AGENT_WINDOW=separate`
+(agent tabs in a window of their own) work in Firefox-family browsers too.
+
 ### Browser on another computer
 
 When your agent runs on one machine and your browser on another (over Tailscale, say), browse runs next to the agent
@@ -203,7 +227,9 @@ extension from your browser to finish.
   passes that `tab`. Agents use the tab ids they opened or were given, and leave other tabs alone unless you ask.
   Tabs can be opened with options that stick: `group` (the tab group's title, and a handle to close them together),
   `allowedOrigins`, `readOnly`, `keepVisible`, `keepOpen` (never close it as idle) and `browser`. Popups a page opens
-  become agent tabs too.
+  become agent tabs too, with the same options, and so does a new page `execute` opens from a tab
+  (`context.newPage()`); options passed to `newPage` replace the ones it would keep. A read-only tab can't navigate,
+  so a read-only new page opens at the URL of its first `goto`.
 - **Tabs keep their ids, and an agent can name one.** `tabs` with `action: "new"` and an `id` like `work-mail` opens
   that tab once: asking again returns the same tab without navigating it, and every tool takes `work-mail` as `tab`.
   The id lasts while the tab stays open: a relay restart or extension reload keeps it, and a browser restart loses it
@@ -251,18 +277,23 @@ extension from your browser to finish.
   these with the `settings` tool when you ask them to.
 - **Labs** (under **labs** on the options page, each off until you turn it on): experimental features. **Save pages
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
-  sees the new tool. Labs features only work in browsers that have the browse extension.
+  sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
+  computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
+  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
+  features only work in browsers that have the browse extension.
 
 ## Tools
 
 OpenCode, which composes tools in code mode, gets the plain tools. Every other MCP client gets `execute`, `status` and
-`tabs`; `execute` runs JavaScript that can call all of them. The relay decides by the client's name
-(`OPENCODE_BROWSER_TOOLS=plain|execute|all` on the relay overrides it).
+`tabs`; `execute` runs JavaScript that can call all of them. The relay decides by the client's name. To pick for one
+agent, add `--tools plain`, `--tools execute` or `--tools all` after `mcp` in its browse entry (`browse mcp --tools
+plain`), say for a client with its own code mode; `browse install` keeps the flag when it updates the entry, and
+`OPENCODE_BROWSER_TOOLS=plain|execute|all` on the relay overrides it for every client.
 
 | Tool | What it does |
 | --- | --- |
 | `navigate` | Open a page: without `tab`, in a new background tab whose id it returns |
-| `snapshot` | A compact outline of the page with refs (`e12`) for the other tools, iframes included; scopes to the page's main area when there's exactly one and says what it left out |
+| `snapshot` | A compact outline of the page with refs (`e12`) for the other tools, iframes included; scopes to the page's main area when there's exactly one and says what it left out, including how many blocks of visible plain text have no line |
 | `click`, `fill`, `type`, `press`, `select`, `hover`, `drag`, `scroll` | Act on a ref, selector or point, with human-like input |
 | `wait_for`, `dialog`, `upload`, `eval` | Wait for text, a URL or an element; answer dialogs; set files on an input or a button that opens the file chooser; run JavaScript in the page |
 | `screenshot`, `screenshot_diff` | The viewport, full page, an element or a rectangle; compare with a baseline |
@@ -292,9 +323,12 @@ The agent starts `browse mcp`, a small stdio proxy, which starts the relay on de
 `127.0.0.1:19988` (or the next free port from 19990–19997 when another program holds it). The extension connects to
 the relay over a WebSocket and runs its commands in your browser through `chrome.debugger`.
 
-- **The relay** (`browse serve`, in `rust/`) keeps agent tabs, handoffs, recordings and network captures, talks the
-  Chrome DevTools Protocol to each tab, and runs `execute` scripts in an embedded JavaScript engine (QuickJS). It
-  runs until it's stopped (`browse restart`, `browse uninstall`, a signal) or restarts onto an update.
+- **The relay** (`browse serve`, in `rust/`) keeps agent tabs, handoffs, recordings and network captures, drives
+  each tab through a protocol driver (Chrome DevTools Protocol via the extension, or WebDriver BiDi directly for
+  Firefox-family browsers), and runs `execute` scripts in an embedded JavaScript engine (QuickJS). It runs until it's
+  stopped (`browse restart`, `browse uninstall`, a signal) or restarts onto an update. The relay browse starts runs
+  apart from the agent that started it, so closing that agent doesn't stop it (on Linux with systemd, in a user scope
+  of its own via `systemd-run`).
 - **The extension** (`src/`) runs the relay's commands through `chrome.debugger`, keeps agent tabs in collapsed groups
   by default (or their own window), closes idle ones, and shows the toolbar badge and the handoff card.
 - **Quiet in the page.** browse doesn't enable the CDP domains pages can detect, runs its own code in isolated worlds
@@ -303,8 +337,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
   "started debugging" bar while the debugger is attached.
 
 Permissions: `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `scripting` (to add the handoff card only to tabs
-agents use), `webNavigation` (to keep popups agents open with their other tabs), `notifications` (to tell you an agent
-needs you while it records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
+agents use), `webNavigation` (to keep popups agents open with their other tabs), `webRequest` (observe only: to see
+when a page an agent just opened has finished loading), `notifications` (to tell you an agent needs you while it
+records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
 computer except what your agent sends to its model provider; see the [privacy policy](store/privacy-policy.md).
 
 ## Security
@@ -365,7 +400,7 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 | `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS=30000` | How long the relay waits for the extension to answer a command |
 | `OPENCODE_BROWSER_PING_TIMEOUT_MS=10000` | How long a ping may go unanswered before the browser counts as asleep |
 | `OPENCODE_BROWSER_PORT=20000` | Pin the relay's port, with no fallback. The extension finds only browse's own ports (19988, 19990–19997) by itself, so enter `localhost:<port>` as its relay address when you pair. Running `browse install` with it set writes it into each agent's MCP entry, so agents start `browse mcp` on it (dsh and Mistral Vibe need it added by hand); install never removes a port it wrote, so stop pinning by deleting it or re-running install with the new port |
-| `OPENCODE_BROWSER_TOOLS=plain\|execute\|all` | Which tools every client gets |
+| `OPENCODE_BROWSER_TOOLS=plain\|execute\|all` | Which tools every client gets, over each agent's `browse mcp --tools` |
 
 ## Troubleshooting
 

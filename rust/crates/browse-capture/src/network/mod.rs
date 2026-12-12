@@ -39,19 +39,20 @@ struct Active {
     ends_at: String,
     shared: Arc<Shared>,
     stop_tx: Option<oneshot::Sender<()>>,
-    events_task: Option<tokio::task::JoinHandle<()>>,
+    events_task: Option<tokio::task::JoinHandle<Option<Subscription<NetworkEvent>>>>,
     _expiry: TaskGuard,
     _busy: BusyGuard,
 }
 
 impl Active {
-    async fn stop_events(&mut self) {
+    /// Stops reading events and hands back the subscription, still running: bodies are fetched before it is stopped,
+    /// since `Network.disable` discards them.
+    async fn stop_events(&mut self) -> Option<Subscription<NetworkEvent>> {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(task) = self.events_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-        }
+        let task = self.events_task.take()?;
+        tokio::time::timeout(Duration::from_secs(2), task).await.ok()?.ok()?
     }
 }
 
@@ -482,8 +483,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             tokio::select! {
                 _ = &mut stopped => {
                     drain_after_flush(&listener, &mut sub);
-                    sub.stop().await;
-                    return;
+                    return Some(sub);
                 }
                 event = sub.recv() => match event {
                     Some(NetworkEvent::Closed(reason)) => break reason.to_string(),
@@ -492,7 +492,11 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
                 }
             }
         };
+        // Clean up now, not after the drain: a tab the debugger was attached to again lives on, and a late
+        // `Network.disable` would switch off a capture started on it in the meantime.
+        drop(sub);
         end_with_tab(weak, listener, reason).await;
+        None
     });
     let weak = Arc::downgrade(&capture);
     let expiry = tokio::spawn(async move {
@@ -508,12 +512,13 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             ));
         }
     });
-    let ends_at = crate::iso_time(std::time::SystemTime::now() + Duration::from_millis(max_duration as u64));
+    let now = browse_core::time::now_ms();
+    let ends_at = browse_core::time::iso(now.saturating_add(max_duration as u64));
     network.ended = None;
     network.ended_result = None;
     network.active = Some(Active {
         tab,
-        started_at: crate::now_iso(),
+        started_at: browse_core::time::iso(now),
         ends_at,
         shared,
         stop_tx: Some(stop_tx),
@@ -534,32 +539,41 @@ async fn end_with_tab(weak: Weak<state::CaptureState>, shared: Arc<Shared>, reas
     active.stop_tx.take();
     active.events_task.take();
     let entries = active.shared.drain(&format!("the capture ended before the request completed: {reason}")).await;
-    let mut result = stop_result(&active, &entries);
+    let mut result = stop_result(&active, entries).await;
     result["endedBecause"] = json!(reason);
     network.ended = Some(reason);
     network.ended_result = Some(result);
 }
 
-fn stop_result(active: &Active, entries: &[CapturedEntry]) -> Value {
-    let (redacted, omissions) = finish(entries);
-    let inner = active.shared.inner.lock().unwrap();
-    let mut result = json!({
-        "active": false,
-        "tab": active.tab,
-        "startedAt": active.started_at,
-        "stoppedAt": crate::now_iso(),
-        "entryCount": redacted.len(),
-        "responseCount": redacted.iter().filter(|entry| entry.response.is_some()).count(),
-        "failureCount": redacted.iter().filter(|entry| entry.failure.is_some()).count(),
-        "capturedBodyBytes": inner.budget.captured_body_bytes,
-        "truncatedBodyCount": inner.budget.truncated_body_count + omissions,
-        "droppedEntryCount": inner.dropped_entry_count,
-    });
-    if inner.missed_event_count > 0 {
-        result["missedEventCount"] = json!(inner.missed_event_count);
-    }
-    result["exchanges"] = json!(redacted);
-    result
+async fn stop_result(active: &Active, entries: Vec<CapturedEntry>) -> Value {
+    let tab = active.tab;
+    let started_at = active.started_at.clone();
+    let (captured_body_bytes, truncated_body_count, dropped_entry_count, missed_event_count) = {
+        let inner = active.shared.inner.lock().unwrap();
+        (inner.budget.captured_body_bytes, inner.budget.truncated_body_count, inner.dropped_entry_count, inner.missed_event_count)
+    };
+    tokio::task::spawn_blocking(move || {
+        let (redacted, omissions) = finish(&entries);
+        let mut result = json!({
+            "active": false,
+            "tab": tab,
+            "startedAt": started_at,
+            "stoppedAt": crate::now_iso(),
+            "entryCount": redacted.len(),
+            "responseCount": redacted.iter().filter(|entry| entry.response.is_some()).count(),
+            "failureCount": redacted.iter().filter(|entry| entry.failure.is_some()).count(),
+            "capturedBodyBytes": captured_body_bytes,
+            "truncatedBodyCount": truncated_body_count + omissions,
+            "droppedEntryCount": dropped_entry_count,
+        });
+        if missed_event_count > 0 {
+            result["missedEventCount"] = json!(missed_event_count);
+        }
+        result["exchanges"] = json!(redacted);
+        result
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "active": false, "tab": tab }))
 }
 
 async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
@@ -575,9 +589,13 @@ async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             None => bail_user!("network capture is not active in this tab"),
         }
     };
-    active.stop_events().await;
+    let sub = active.stop_events().await;
     let entries = active.shared.drain("the capture stopped before the request completed").await;
-    json_output(&stop_result(&active, &entries))
+    if let Some(sub) = sub {
+        sub.stop().await;
+    }
+    let result = stop_result(&active, entries).await;
+    json_output(&result)
 }
 
 pub(crate) struct NetworkTool;
@@ -592,8 +610,9 @@ impl Tool for NetworkTool {
                 exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form \
                 and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, \
                 scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they \
-                can't be checked for credentials. If the tab closes the capture ends and the next stop still returns \
-                what it captured, with endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all \
+                can't be checked for credentials. If the tab closes, or Chrome detaches browse from it and browse \
+                attaches again, the capture ends and the next stop still returns what it captured, with \
+                endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all \
                 cookie values, secret-named query/fragment/JSON/form fields, token-like path segments, and known values \
                 where they reappear in URLs, headers and JSON bodies (inside JSON bodies a value under 16 characters is \
                 matched only if it came from a password or one-time-code field, or from a secret-named URL query or \
@@ -694,6 +713,35 @@ mod tests {
         assert!(!error, "{stopped}");
         assert!(started.elapsed() < Duration::from_millis(100), "stop waited {}", started.elapsed().as_millis());
         assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("http://a/hang"), "{stopped}");
+    }
+
+    /// Bodies still being fetched when stop arrives are fetched before `Network.disable`, which discards them.
+    #[tokio::test]
+    async fn stop_fetches_queued_bodies_before_disabling_network() {
+        let cdp = FakeCdp::new();
+        cdp.reply("Network.getResponseBody", json!({ "body": "{\"ok\":true}", "base64Encoded": false }));
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let shared = state::get(&ctx, 1).await.unwrap().network.lock().await.active.as_ref().unwrap().shared.clone();
+        let busy = shared.finalizers.acquire_many(MAX_FINALIZERS as u32).await.unwrap();
+        sent(&cdp, "1", "http://a/api");
+        let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+        cdp.emit("Network.responseReceived", json!({ "requestId": "1", "response": api }), None);
+        cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+        settle().await;
+        let stopping = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { call(&ctx, network_tool().as_ref(), json!({ "action": "stop" })).await }
+        });
+        settle().await;
+        drop(busy);
+        let (error, stopped) = stopping.await.unwrap();
+        assert!(!error, "{stopped}");
+        assert_eq!(stopped["exchanges"][0]["response"]["body"]["text"], json!("{\"ok\":true}"), "{stopped}");
+        let sent = cdp.sent.lock().unwrap();
+        let position = |method: &str| sent.iter().position(|(m, _, _)| m == method).unwrap();
+        assert!(position("Network.getResponseBody") < position("Network.disable"), "{:?}", *sent);
     }
 
     /// A request that starts after the stop must not be part of the result.

@@ -197,6 +197,7 @@ pub struct Input<'a> {
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
     bounded: bool,
+    pressed: bool,
 }
 
 const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800);
@@ -210,7 +211,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false }
+        Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false }
     }
 
     pub fn human(&self) -> bool {
@@ -223,6 +224,11 @@ impl<'a> Input<'a> {
 
     pub fn pointer(&self) -> Option<Point> {
         self.state.pointer
+    }
+
+    /// Whether a mouse button press was sent to the page.
+    pub fn pressed(&self) -> bool {
+        self.pressed
     }
 
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
@@ -279,9 +285,9 @@ impl<'a> Input<'a> {
         }
         let started = std::time::Instant::now();
         let driver = self.page.driver().clone();
-        let task = tokio::spawn(async move { send(driver).await });
+        // Await the event in place so timed-out calls don't outlive the step as detached tasks.
         let gap = std::time::Duration::from_micros((gap_ms * 1000.0) as u64);
-        let _ = tokio::time::timeout(gap, task).await;
+        let _ = tokio::time::timeout(gap, send(driver)).await;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         human::sleep_ms(gap_ms - elapsed).await;
         Ok(())
@@ -314,8 +320,20 @@ impl<'a> Input<'a> {
         }
     }
 
+    pub fn aim_in_box(&mut self, target: Point, width: f64, height: f64) -> Point {
+        self.state.aim_in_box(target, width, height)
+    }
+
+    pub fn mark_aimed(&mut self, point: Point) {
+        self.state.mark_aimed(point);
+    }
+
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
-        let target = if self.human { self.state.aim(to) } else { to };
+        let target = if self.human {
+            self.state.take_pre_aimed(to).unwrap_or_else(|| self.state.aim(to))
+        } else {
+            to
+        };
         let modifiers = self.modifiers;
         if self.human {
             let bounds = self.viewport().await;
@@ -357,6 +375,8 @@ impl<'a> Input<'a> {
             click_count: click_count.max(1) as u32,
             modifiers: self.modifiers,
         };
+        // dispatch sends nothing while a dialog is open.
+        self.pressed |= self.page.blocking_dialog().is_none();
         self.dispatch(move |d| async move { d.pointer(event).await }).await
     }
 
@@ -468,6 +488,15 @@ impl<'a> Input<'a> {
         self.dispatch(move |d| async move { d.key(event).await }).await
     }
 
+    /// Releases Shift when a run held it, before a character that doesn't need it.
+    async fn release_shift(&mut self, shift: &mut Option<KeyDef>) -> Result<()> {
+        if let Some(def) = shift.clone() {
+            self.key_up(&def).await?;
+            *shift = None;
+        }
+        Ok(())
+    }
+
     pub async fn press(&mut self, combo: &str) -> Result<()> {
         let mut chars = combo.chars();
         if let (Some(c), None) = (chars.next(), chars.next())
@@ -494,30 +523,52 @@ impl<'a> Input<'a> {
             def.key = upper.clone();
             def.text = upper;
         }
-        self.key_down(&def).await?;
-        self.key_up(&def).await?;
-        for def in held.iter().rev() {
-            self.key_up(def).await?;
+        let outcome = async {
+            self.key_down(&def).await?;
+            if self.human {
+                self.state.before_key_up().await;
+            }
+            self.key_up(&def).await
         }
-        Ok(())
+        .await;
+        // Modifiers come up even when the key itself failed, so none is left stuck on the page.
+        for modifier in held.iter().rev() {
+            let _ = self.key_up(modifier).await;
+        }
+        outcome
     }
 
     pub async fn type_text(&mut self, text: &str, delay_ms: f64) -> Result<()> {
+        let mut shift: Option<KeyDef> = None;
+        let outcome = self.type_run(text, delay_ms, &mut shift).await;
+        // Shift always comes up, even when typing stopped part-way (a dialog, a failed command).
+        if let Some(def) = shift {
+            let _ = self.key_up(&def).await;
+        }
+        outcome
+    }
+
+    /// Types a run of characters, holding Shift down across neighbouring shifted keys as a person does.
+    async fn type_run(&mut self, text: &str, delay_ms: f64, shift: &mut Option<KeyDef>) -> Result<()> {
         for c in text.chars() {
             match char_definition(c) {
                 Some((def, needs_shift)) => {
-                    let shift = key_definition("Shift").unwrap();
-                    if needs_shift && !self.modifiers.contains(Modifiers::SHIFT) {
-                        self.key_down(&shift).await?;
-                        self.key_down(&def).await?;
-                        self.key_up(&def).await?;
-                        self.key_up(&shift).await?;
-                    } else {
-                        self.key_down(&def).await?;
-                        self.key_up(&def).await?;
+                    if needs_shift && shift.is_none() && !self.modifiers.contains(Modifiers::SHIFT) {
+                        let held = shift_definition(self.human);
+                        self.key_down(&held).await?;
+                        *shift = Some(held);
+                    } else if !needs_shift && shift.is_some() {
+                        self.release_shift(shift).await?;
                     }
+                    self.key_down(&def).await?;
+                    if self.human {
+                        self.state.before_key_up().await;
+                    }
+                    self.key_up(&def).await?;
                 }
                 None => {
+                    // Inserted text is not a key: Shift must be up first.
+                    self.release_shift(shift).await?;
                     if self.human {
                         self.state.before_key().await;
                     }
@@ -601,9 +652,20 @@ fn shifted(key: &str) -> Option<String> {
     None
 }
 
+/// The Shift key a run of shifted characters holds: people use either hand; without human input, the left one.
+fn shift_definition(human: bool) -> KeyDef {
+    let mut def = key_definition("Shift").unwrap();
+    if human && human::unit() < 0.5 {
+        def.code = "ShiftRight".into();
+    }
+    def
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use tokio::sync::broadcast;
 
     #[test]
     fn combos_parse() {
@@ -628,5 +690,161 @@ mod tests {
         assert_eq!(char_definition('é'), None);
         assert_eq!(key_definition("F5").unwrap().code, "F5");
         assert_eq!(key_definition("Enter").unwrap().text, "\r");
+    }
+
+    /// A tab that records the key events and inserted text it is sent, so typing can be inspected.
+    struct RecordingTab {
+        events: broadcast::Sender<browse_core::PageEvent>,
+        keys: Mutex<Vec<KeyEvent>>,
+        key_times: Mutex<Vec<std::time::Instant>>,
+        inserts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl browse_core::CaptureDriver for RecordingTab {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TabDriver for RecordingTab {
+        fn events(&self) -> broadcast::Receiver<browse_core::PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![browse_core::Frame {
+                id: browse_core::FrameId::from("top"),
+                parent: None,
+                url: "about:blank".into(),
+                name: String::new(),
+                document: browse_core::DocumentId(1),
+            }])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            Err(DriverError::Unsupported("navigate"))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> {
+            Err(DriverError::Unsupported("reload"))
+        }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, _: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            Err(DriverError::Unsupported("evaluate"))
+        }
+        async fn call(&self, _: &browse_core::Receiver, _: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+            Err(DriverError::Unsupported("call"))
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+            Err(DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, event: KeyEvent) -> browse_core::DriverResult<()> {
+            self.keys.lock().unwrap().push(event);
+            self.key_times.lock().unwrap().push(std::time::Instant::now());
+            Ok(())
+        }
+        async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
+            self.inserts.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> {
+            Ok(browse_core::DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+            Err(DriverError::NoDialog)
+        }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver {
+            self
+        }
+    }
+
+    async fn recording_page() -> (Arc<TabPage>, Arc<RecordingTab>) {
+        let tab = Arc::new(RecordingTab {
+            events: broadcast::channel(16).0,
+            keys: Mutex::new(Vec::new()),
+            key_times: Mutex::new(Vec::new()),
+            inserts: Mutex::new(Vec::new()),
+        });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        (page, tab)
+    }
+
+    #[tokio::test]
+    async fn shift_is_held_across_a_run_of_shifted_keys() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.type_text("A?b", 0.0).await.unwrap();
+        let keys = tab.keys.lock().unwrap();
+        let codes: Vec<&str> = keys.iter().map(|key| key.code.as_str()).collect();
+        assert_eq!(codes.len(), 8, "{codes:?}");
+        let shift = codes[0];
+        assert!(matches!(shift, "ShiftLeft" | "ShiftRight"), "{codes:?}");
+        assert_eq!(codes, [shift, "KeyA", "KeyA", "Slash", "Slash", shift, "KeyB", "KeyB"]);
+        let downs: Vec<bool> = keys.iter().map(|key| key.down).collect();
+        assert_eq!(downs, [true, true, false, true, false, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn shift_comes_up_before_inserted_text() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.type_text("Aé", 0.0).await.unwrap();
+        let codes: Vec<String> = tab.keys.lock().unwrap().iter().map(|key| key.code.clone()).collect();
+        assert_eq!(codes.len(), 4, "{codes:?}");
+        assert!(matches!(codes[3].as_str(), "ShiftLeft" | "ShiftRight"), "Shift is up before the insert");
+        assert_eq!(*tab.inserts.lock().unwrap(), vec!["é".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn human_keys_hold_dwell_while_non_human_stays_instant() {
+        let (page, tab) = recording_page().await;
+        let mut human_input = Input::new(&page, true).await;
+        human_input.type_text("ab", 0.0).await.unwrap();
+        human_input.press("Enter").await.unwrap();
+        let keys = tab.keys.lock().unwrap().clone();
+        let times = tab.key_times.lock().unwrap().clone();
+        assert_eq!(keys.len(), 6);
+        for pair in 0..3 {
+            assert!(keys[pair * 2].down && !keys[pair * 2 + 1].down);
+            let dwell = times[pair * 2 + 1].duration_since(times[pair * 2]).as_millis();
+            assert!(dwell >= 30, "human key {} dwell {dwell} ms < 30 ms", keys[pair * 2].code);
+        }
+
+        let (fast_page, fast_tab) = recording_page().await;
+        let mut fast_input = Input::new(&fast_page, false).await;
+        fast_input.type_text("ab", 0.0).await.unwrap();
+        fast_input.press("Enter").await.unwrap();
+        let fast_times = fast_tab.key_times.lock().unwrap().clone();
+        assert_eq!(fast_times.len(), 6);
+        for pair in 0..3 {
+            let dwell = fast_times[pair * 2 + 1].duration_since(fast_times[pair * 2]).as_millis();
+            assert!(dwell < 15, "non-human key dwell {dwell} ms should be instant");
+        }
     }
 }
