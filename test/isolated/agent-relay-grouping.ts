@@ -221,6 +221,45 @@ describe("grouping: one group per session", () => {
     expect(tab(userTab).active).toBe(true)
   })
 
+  for (const [initial, expected] of [["C", "C"], ["Cp", "P"], ["M", "M"], ["A", "A"], ["K", "K"]] as const) {
+    test(`Continue restores ${expected} on the selected handoff group before resuming`, async () => {
+      await userWindow()
+      const sessionId = "c-return-" + initial
+      const { tabId, groupId } = await agentTab(sessionId)
+      const control = { sessionId, tabIds: [tabId] }
+      await command("session.group", { ...control, title: initial, collapsed: true })
+      await command("session.group", { ...control, title: "Login", collapsed: false })
+      const handoffId = "login-" + initial
+      await command("pageStatus.set", { tabId, status: { state: "waiting", owner: "session", sessionId, message: "Login", handoffId } })
+      await stub.chrome.tabs.update(tabId, { active: true })
+      const complete = (id: string) => relay.runtimeMessage({ action: "handoff.complete", handoffId: id }, { tab: { id: tabId } } as chrome.runtime.MessageSender, () => {})
+      complete("stale")
+      await settle()
+      expect(group(groupId)?.title).toBe(`Login${MARKER}`)
+      complete(handoffId)
+      await until(() => socket().received.some(m => m.method === "handoff.completed" && m.params?.handoffId === handoffId))
+      expect(group(groupId)?.title).toBe(`${expected}${MARKER}`)
+      expect(group(groupId)?.collapsed).toBe(false)
+      expect(tab(tabId).active).toBe(true)
+      await command("tabs.group", { tabId, sessionId })
+      expect(group(groupId)?.title).toBe(`${expected}${MARKER}`)
+    })
+  }
+
+  test("Continue leaves a group with a new foreign member alone and still resumes", async () => {
+    const { user } = await userWindow()
+    const sessionId = "c-return-shared"
+    const { tabId, groupId } = await agentTab(sessionId)
+    await command("session.group", { sessionId, tabIds: [tabId], title: "Login", collapsed: false })
+    const handoffId = "login-shared"
+    await command("pageStatus.set", { tabId, status: { state: "waiting", owner: "session", sessionId, message: "Login", handoffId } })
+    const foreign = await stub.chrome.tabs.create({ windowId: user.id, url: "https://user.example/", active: false })
+    await stub.chrome.tabs.group({ tabIds: [foreign.id], groupId })
+    relay.runtimeMessage({ action: "handoff.complete", handoffId }, { tab: { id: tabId } } as chrome.runtime.MessageSender, () => {})
+    await until(() => socket().received.some(m => m.method === "handoff.completed" && m.params?.handoffId === handoffId))
+    expect(group(groupId)?.title).toBe(`Login${MARKER}`)
+  })
+
   test("session group controls preserve active tabs and pending handoffs", async () => {
     const { userTab } = await userWindow()
     const c = await agentTab("c-protected")

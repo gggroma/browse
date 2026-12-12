@@ -26,6 +26,7 @@ export function createRelayGrouping(deps: {
    */
   const sessionGroups = new Map<string, number>()
   const titles = new Map<string, string>()
+  const handoffTitles = new Map<number, { sessionId: string; label: string; temporary: string; tabs: Set<number> }>()
   /** Opera Tab Islands dissolve 1-tab groups; maps groupId -> inert extension-owned anchor tabId. */
   const anchorTabs = new Map<number, number>()
   const titlesKey = "agentSessionGroupTitles"
@@ -363,6 +364,7 @@ export function createRelayGrouping(deps: {
 
   const onGroupRemoved = (removed: chrome.tabGroups.TabGroup) => {
     void restoreSessionGroups().then(async () => {
+      handoffTitles.delete(removed.id)
       await removeAnchorForGroup(removed.id)
       const keys = Array.from(sessionGroups)
         .filter(([, groupId]) => groupId === removed.id)
@@ -426,6 +428,12 @@ export function createRelayGrouping(deps: {
         titles.set(params.sessionId, params.title)
         await chrome.storage.local.set({ [titlesKey]: Object.fromEntries(titles) })
         await chrome.tabGroups.update(group.id, { title: `${params.title}${GROUP_MARKER}` })
+        // Remember the verified members before handing a named, expanded group to the user.
+        const previous = group.title?.replace(/\u2063+$/, "")
+        if (params.collapsed === false && previous && /^(?:[A-Z]|Cp)$/.test(previous)) {
+          handoffTitles.set(group.id, { sessionId: params.sessionId, label: previous === "Cp" ? "P" : previous,
+            temporary: params.title, tabs: new Set(realMembers.map(t => t.id!)) })
+        } else if (handoffTitles.get(group.id)?.temporary !== params.title) handoffTitles.delete(group.id)
       }
       const actual = await waitForGroup(group.id)
       const confirmedMembers = (await chrome.tabs.query({ groupId: group.id })).filter(t => !isAnchorTab(t.id))
@@ -438,7 +446,24 @@ export function createRelayGrouping(deps: {
     return { groups: result }
   }
 
+  // Continue permits only the original short label, even when the user is watching the selected tab.
+  const restoreHandoffTitle = async (sessionId: string, tabId: number) => {
+    const id = sessionGroups.get(sessionId)
+    if (id === undefined) return
+    const saved = handoffTitles.get(id)
+    if (!saved || saved.sessionId !== sessionId || !saved.tabs.has(tabId)) return
+    const group = await chrome.tabGroups.get(id)
+    const members = (await chrome.tabs.query({ groupId: id })).filter(t => !isAnchorTab(t.id))
+    if (group.shared || group.title !== `${saved.temporary}${GROUP_MARKER}` || handoffTitles.get(id) !== saved ||
+        members.length !== saved.tabs.size || members.some(t => t.id === undefined || !saved.tabs.has(t.id) || !deps.relayTabs.has(t.id))) return
+    await chrome.tabGroups.update(id, { title: `${saved.label}${GROUP_MARKER}` })
+    handoffTitles.delete(id)
+    titles.set(sessionId, saved.label)
+    await chrome.storage.local.set({ [titlesKey]: Object.fromEntries(titles) })
+  }
+
   const onBrowserStartup = () => {
+    handoffTitles.clear()
     sessionGroups.clear()
     anchorTabs.clear()
     void chrome.storage.local.remove([SESSION_GROUPS_KEY, anchorsKey])
@@ -447,6 +472,7 @@ export function createRelayGrouping(deps: {
   return {
     group,
     sessionGroup,
+    restoreHandoffTitle,
     countShared,
     recountShared,
     renameForPage,

@@ -741,7 +741,14 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       if (message.action === "handoff.complete") {
         if (typeof tabId === "number" && typeof message.handoffId === "string") {
           log.add("handoff.completed", { tabId, from: "page" })
-          send({ method: "handoff.completed", params: { tabId, handoffId: message.handoffId } })
+          const handoffId = message.handoffId
+          const page = pageStatuses.get(tabId)
+          const resume = () => send({ method: "handoff.completed", params: { tabId, handoffId } })
+          if (page?.state === "waiting" && page.handoffId === handoffId && page.owner === "session" && page.sessionId && !page.readOnly) {
+            void grouping.restoreHandoffTitle(page.sessionId, tabId)
+              .catch(error => log.add("handoff.title.error", { tabId, error: text(error) }))
+              .finally(resume)
+          } else resume()
         }
         return false
       }
